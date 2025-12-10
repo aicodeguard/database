@@ -27,7 +27,7 @@ class Query
     public const TYPE_ENDS_WITH = 'endsWith';
     public const TYPE_NOT_ENDS_WITH = 'notEndsWith';
 
-    // General spatial method constants (for spatial-only operations)
+    // Spatial methods
     public const TYPE_CROSSES = 'crosses';
     public const TYPE_NOT_CROSSES = 'notCrosses';
     public const TYPE_DISTANCE_EQUAL = 'distanceEqual';
@@ -40,6 +40,11 @@ class Query
     public const TYPE_NOT_OVERLAPS = 'notOverlaps';
     public const TYPE_TOUCHES = 'touches';
     public const TYPE_NOT_TOUCHES = 'notTouches';
+
+    // Vector query methods
+    public const TYPE_VECTOR_DOT = 'vectorDot';
+    public const TYPE_VECTOR_COSINE = 'vectorCosine';
+    public const TYPE_VECTOR_EUCLIDEAN = 'vectorEuclidean';
 
     public const TYPE_SELECT = 'select';
 
@@ -91,6 +96,9 @@ class Query
         self::TYPE_NOT_OVERLAPS,
         self::TYPE_TOUCHES,
         self::TYPE_NOT_TOUCHES,
+        self::TYPE_VECTOR_DOT,
+        self::TYPE_VECTOR_COSINE,
+        self::TYPE_VECTOR_EUCLIDEAN,
         self::TYPE_SELECT,
         self::TYPE_ORDER_DESC,
         self::TYPE_ORDER_ASC,
@@ -101,6 +109,12 @@ class Query
         self::TYPE_CURSOR_BEFORE,
         self::TYPE_AND,
         self::TYPE_OR,
+    ];
+
+    public const VECTOR_TYPES = [
+        self::TYPE_VECTOR_DOT,
+        self::TYPE_VECTOR_COSINE,
+        self::TYPE_VECTOR_EUCLIDEAN,
     ];
 
     protected const LOGICAL_TYPES = [
@@ -277,7 +291,10 @@ class Query
             self::TYPE_NOT_TOUCHES,
             self::TYPE_OR,
             self::TYPE_AND,
-            self::TYPE_SELECT => true,
+            self::TYPE_SELECT,
+            self::TYPE_VECTOR_DOT,
+            self::TYPE_VECTOR_COSINE,
+            self::TYPE_VECTOR_EUCLIDEAN => true,
             default => false,
         };
     }
@@ -446,7 +463,11 @@ class Query
      */
     public static function notEqual(string $attribute, string|int|float|bool|array $value): self
     {
-        return new self(self::TYPE_NOT_EQUAL, $attribute, is_array($value) ? $value : [$value]);
+        // maps or not an array
+        if ((is_array($value) && !array_is_list($value)) || !is_array($value)) {
+            $value = [$value];
+        }
+        return new self(self::TYPE_NOT_EQUAL, $attribute, $value);
     }
 
     /**
@@ -857,7 +878,7 @@ class Query
 
                     break;
                 case Query::TYPE_LIMIT:
-                    // keep the 1st limit encountered and ignore the rest
+                    // Keep the 1st limit encountered and ignore the rest
                     if ($limit !== null) {
                         break;
                     }
@@ -958,6 +979,14 @@ class Query
     public function isSpatialAttribute(): bool
     {
         return in_array($this->attributeType, Database::SPATIAL_TYPES);
+    }
+
+    /**
+     * @return bool
+     */
+    public function isObjectAttribute(): bool
+    {
+        return $this->attributeType === Database::VAR_OBJECT;
     }
 
     // Spatial query methods
@@ -1112,5 +1141,41 @@ class Query
     public static function notTouches(string $attribute, array $values): self
     {
         return new self(self::TYPE_NOT_TOUCHES, $attribute, [$values]);
+    }
+
+    /**
+     * Helper method to create Query with vectorDot method
+     *
+     * @param string $attribute
+     * @param array<float> $vector
+     * @return Query
+     */
+    public static function vectorDot(string $attribute, array $vector): self
+    {
+        return new self(self::TYPE_VECTOR_DOT, $attribute, [$vector]);
+    }
+
+    /**
+     * Helper method to create Query with vectorCosine method
+     *
+     * @param string $attribute
+     * @param array<float> $vector
+     * @return Query
+     */
+    public static function vectorCosine(string $attribute, array $vector): self
+    {
+        return new self(self::TYPE_VECTOR_COSINE, $attribute, [$vector]);
+    }
+
+    /**
+     * Helper method to create Query with vectorEuclidean method
+     *
+     * @param string $attribute
+     * @param array<float> $vector
+     * @return Query
+     */
+    public static function vectorEuclidean(string $attribute, array $vector): self
+    {
+        return new self(self::TYPE_VECTOR_EUCLIDEAN, $attribute, [$vector]);
     }
 }

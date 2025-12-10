@@ -3,6 +3,7 @@
 namespace Utopia\Database;
 
 use Exception;
+use Swoole\Coroutine;
 use Throwable;
 use Utopia\Cache\Cache;
 use Utopia\CLI\Console;
@@ -25,6 +26,7 @@ use Utopia\Database\Helpers\ID;
 use Utopia\Database\Helpers\Permission;
 use Utopia\Database\Helpers\Role;
 use Utopia\Database\Validator\Authorization;
+use Utopia\Database\Validator\Authorization\Input;
 use Utopia\Database\Validator\Index as IndexValidator;
 use Utopia\Database\Validator\IndexDependency as IndexDependencyValidator;
 use Utopia\Database\Validator\PartialStructure;
@@ -36,22 +38,22 @@ use Utopia\Database\Validator\Structure;
 
 class Database
 {
-    public const VAR_STRING = 'string';
     // Simple Types
+    public const VAR_STRING = 'string';
     public const VAR_INTEGER = 'integer';
     public const VAR_FLOAT = 'double';
     public const VAR_BOOLEAN = 'boolean';
     public const VAR_DATETIME = 'datetime';
+
+    // ID types
     public const VAR_ID = 'id';
-    public const VAR_OBJECT_ID = 'objectId';
+    public const VAR_UUID7 = 'uuid7';
 
-    public const INT_MAX = 2147483647;
-    public const BIG_INT_MAX = PHP_INT_MAX;
-    public const DOUBLE_MAX = PHP_FLOAT_MAX;
+    // object type
+    public const VAR_OBJECT = 'object';
 
-    // Global SRID for geographic coordinates (WGS84)
-    public const SRID = 4326;
-    public const EARTH_RADIUS = 6371000;
+    // Vector types
+    public const VAR_VECTOR = 'vector';
 
     // Relationship Types
     public const VAR_RELATIONSHIP = 'relationship';
@@ -61,14 +63,45 @@ class Database
     public const VAR_LINESTRING = 'linestring';
     public const VAR_POLYGON = 'polygon';
 
-    public const SPATIAL_TYPES = [self::VAR_POINT, self::VAR_LINESTRING, self::VAR_POLYGON];
+    // All spatial types
+    public const SPATIAL_TYPES = [
+        self::VAR_POINT,
+        self::VAR_LINESTRING,
+        self::VAR_POLYGON
+    ];
+
+    // All types which requires filters
+    public const ATTRIBUTE_FILTER_TYPES = [
+        ...self::SPATIAL_TYPES,
+        self::VAR_VECTOR,
+        self::VAR_OBJECT,
+        self::VAR_DATETIME
+    ];
 
     // Index Types
     public const INDEX_KEY = 'key';
     public const INDEX_FULLTEXT = 'fulltext';
     public const INDEX_UNIQUE = 'unique';
     public const INDEX_SPATIAL = 'spatial';
-    public const ARRAY_INDEX_LENGTH = 255;
+    public const INDEX_OBJECT = 'object';
+    public const INDEX_HNSW_EUCLIDEAN = 'hnsw_euclidean';
+    public const INDEX_HNSW_COSINE = 'hnsw_cosine';
+    public const INDEX_HNSW_DOT = 'hnsw_dot';
+
+    // Max limits
+    public const MAX_INT = 2147483647;
+    public const MAX_BIG_INT = PHP_INT_MAX;
+    public const MAX_DOUBLE = PHP_FLOAT_MAX;
+    public const MAX_VECTOR_DIMENSIONS = 16000;
+    public const MAX_ARRAY_INDEX_LENGTH = 255;
+    public const MAX_UID_DEFAULT_LENGTH = 36;
+
+    // Min limits
+    public const MIN_INT = -2147483648;
+
+    // Global SRID for geographic coordinates (WGS84)
+    public const DEFAULT_SRID = 4326;
+    public const EARTH_RADIUS = 6371000;
 
     // Relation Types
     public const RELATION_ONE_TO_ONE = 'oneToOne';
@@ -91,7 +124,6 @@ class Database
     // Orders
     public const ORDER_ASC = 'ASC';
     public const ORDER_DESC = 'DESC';
-
     public const ORDER_RANDOM = 'RANDOM';
 
     // Permissions
@@ -417,6 +449,19 @@ class Database
      */
     private ?DocumentProcessor $singlePassProcessor = null;
     private bool $adapterFiltersRegistered = false;
+
+     * Type mapping for collections to custom document classes
+     * @var array<string, class-string<Document>>
+     */
+    protected array $documentTypes = [];
+
+
+    /**
+     * @var Authorization
+     */
+    private Authorization $authorization;
+
+
     /**
      * @param Adapter $adapter
      * @param Cache $cache
@@ -430,6 +475,8 @@ class Database
         $this->adapter = $adapter;
         $this->cache = $cache;
         $this->instanceFilters = $filters;
+
+        $this->setAuthorization(new Authorization());
 
         self::addFilter(
             'json',
@@ -511,7 +558,7 @@ class Database
                     return $value;
                 }
                 try {
-                    return  self::encodeSpatialData($value, Database::VAR_POINT);
+                    return self::encodeSpatialData($value, Database::VAR_POINT);
                 } catch (\Throwable) {
                     return $value;
                 }
@@ -539,7 +586,7 @@ class Database
                     return $value;
                 }
                 try {
-                    return  self::encodeSpatialData($value, Database::VAR_LINESTRING);
+                    return self::encodeSpatialData($value, Database::VAR_LINESTRING);
                 } catch (\Throwable) {
                     return $value;
                 }
@@ -567,7 +614,7 @@ class Database
                     return $value;
                 }
                 try {
-                    return  self::encodeSpatialData($value, Database::VAR_POLYGON);
+                    return self::encodeSpatialData($value, Database::VAR_POLYGON);
                 } catch (\Throwable) {
                     return $value;
                 }
@@ -581,6 +628,72 @@ class Database
                     return null;
                 }
                 return $this->adapter->decodePolygon($value);
+            }
+        );
+
+        self::addFilter(
+            Database::VAR_VECTOR,
+            /**
+             * @param mixed $value
+             * @return mixed
+             */
+            function (mixed $value) {
+                if (!\is_array($value)) {
+                    return $value;
+                }
+                if (!\array_is_list($value)) {
+                    return $value;
+                }
+                foreach ($value as $item) {
+                    if (!\is_int($item) && !\is_float($item)) {
+                        return $value;
+                    }
+                }
+
+                return \json_encode(\array_map(\floatval(...), $value));
+            },
+            /**
+             * @param string|null $value
+             * @return array|null
+             */
+            function (?string $value) {
+                if (is_null($value)) {
+                    return null;
+                }
+                if (!is_string($value)) {
+                    return $value;
+                }
+                $decoded = json_decode($value, true);
+                return is_array($decoded) ? $decoded : $value;
+            }
+        );
+
+        self::addFilter(
+            Database::VAR_OBJECT,
+            /**
+             * @param mixed $value
+             * @return mixed
+             */
+            function (mixed $value) {
+                if (!\is_array($value)) {
+                    return $value;
+                }
+
+                return \json_encode($value);
+            },
+            /**
+             * @param string|null $value
+             * @return array|null
+             */
+            function (?string $value) {
+                if (is_null($value)) {
+                    return null;
+                }
+                if (!is_string($value)) {
+                    return $value;
+                }
+                $decoded = json_decode($value, true);
+                return is_array($decoded) ? $decoded : $value;
             }
         );
     }
@@ -681,6 +794,39 @@ class Database
         } finally {
             $this->resolveRelationships = $previous;
         }
+    }
+
+    /**
+     * Refetch documents after operator updates to get computed values
+     *
+     * @param Document $collection
+     * @param array<Document> $documents
+     * @return array<Document>
+     */
+    protected function refetchDocuments(Document $collection, array $documents): array
+    {
+        if (empty($documents)) {
+            return $documents;
+        }
+
+        $docIds = array_map(fn ($doc) => $doc->getId(), $documents);
+
+        // Fetch fresh copies with computed operator values
+        $refetched = $this->getAuthorization()->skip(fn () => $this->silent(
+            fn () => $this->find($collection->getId(), [Query::equal('$id', $docIds)])
+        ));
+
+        $refetchedMap = [];
+        foreach ($refetched as $doc) {
+            $refetchedMap[$doc->getId()] = $doc;
+        }
+
+        $result = [];
+        foreach ($documents as $doc) {
+            $result[] = $refetchedMap[$doc->getId()] ?? $doc;
+        }
+
+        return $result;
     }
 
     public function skipRelationshipsExistCheck(callable $callback): mixed
@@ -868,6 +1014,29 @@ class Database
     public function getMetadata(): array
     {
         return $this->adapter->getMetadata();
+    }
+
+    /**
+     * Sets instance of authorization for permission checks
+     *
+     * @param Authorization $authorization
+     * @return self
+     */
+    public function setAuthorization(Authorization $authorization): self
+    {
+        $this->adapter->setAuthorization($authorization);
+        $this->authorization = $authorization;
+        return $this;
+    }
+
+    /**
+     * Get Authorization
+     *
+     * @return Authorization
+     */
+    public function getAuthorization(): Authorization
+    {
+        return $this->authorization;
     }
 
     /**
@@ -1119,6 +1288,96 @@ class Database
         return $this->adapter->getTenantPerDocument();
     }
 
+    /**
+     * Enable or disable LOCK=SHARED during ALTER TABLE operation
+     *
+     * Set lock mode when altering tables
+     *
+     * @param bool $enabled
+     * @return static
+     */
+    public function enableLocks(bool $enabled): static
+    {
+        if ($this->adapter->getSupportForAlterLocks()) {
+            $this->adapter->enableAlterLocks($enabled);
+        }
+
+        return $this;
+    }
+
+    /**
+     * Set custom document class for a collection
+     *
+     * @param string $collection Collection ID
+     * @param class-string<Document> $className Fully qualified class name that extends Document
+     * @return static
+     * @throws DatabaseException
+     */
+    public function setDocumentType(string $collection, string $className): static
+    {
+        if (!\class_exists($className)) {
+            throw new DatabaseException("Class {$className} does not exist");
+        }
+
+        if (!\is_subclass_of($className, Document::class)) {
+            throw new DatabaseException("Class {$className} must extend " . Document::class);
+        }
+
+        $this->documentTypes[$collection] = $className;
+
+        return $this;
+    }
+
+    /**
+     * Get custom document class for a collection
+     *
+     * @param string $collection Collection ID
+     * @return class-string<Document>|null
+     */
+    public function getDocumentType(string $collection): ?string
+    {
+        return $this->documentTypes[$collection] ?? null;
+    }
+
+    /**
+     * Clear document type mapping for a collection
+     *
+     * @param string $collection Collection ID
+     * @return static
+     */
+    public function clearDocumentType(string $collection): static
+    {
+        unset($this->documentTypes[$collection]);
+
+        return $this;
+    }
+
+    /**
+     * Clear all document type mappings
+     *
+     * @return static
+     */
+    public function clearAllDocumentTypes(): static
+    {
+        $this->documentTypes = [];
+
+        return $this;
+    }
+
+    /**
+     * Create a document instance of the appropriate type
+     *
+     * @param string $collection Collection ID
+     * @param array<string, mixed> $data Document data
+     * @return Document
+     */
+    protected function createDocumentInstance(string $collection, array $data): Document
+    {
+        $className = $this->documentTypes[$collection] ?? Document::class;
+
+        return new $className($data);
+    }
+
     public function getPreserveDates(): bool
     {
         return $this->preserveDates;
@@ -1275,7 +1534,11 @@ class Database
 
         $this->silent(fn () => $this->createCollection(self::METADATA, $attributes));
 
-        $this->trigger(self::EVENT_DATABASE_CREATE, $database);
+        try {
+            $this->trigger(self::EVENT_DATABASE_CREATE, $database);
+        } catch (\Throwable $e) {
+            // Ignore
+        }
 
         return true;
     }
@@ -1305,7 +1568,11 @@ class Database
     {
         $databases = $this->adapter->list();
 
-        $this->trigger(self::EVENT_DATABASE_LIST, $databases);
+        try {
+            $this->trigger(self::EVENT_DATABASE_LIST, $databases);
+        } catch (\Throwable $e) {
+            // Ignore
+        }
 
         return $databases;
     }
@@ -1323,10 +1590,14 @@ class Database
 
         $deleted = $this->adapter->delete($database);
 
-        $this->trigger(self::EVENT_DATABASE_DELETE, [
-            'name' => $database,
-            'deleted' => $deleted
-        ]);
+        try {
+            $this->trigger(self::EVENT_DATABASE_DELETE, [
+                'name' => $database,
+                'deleted' => $deleted
+            ]);
+        } catch (\Throwable $e) {
+            // Ignore
+        }
 
         $this->cache->flush();
 
@@ -1349,7 +1620,7 @@ class Database
     public function createCollection(string $id, array $attributes = [], array $indexes = [], ?array $permissions = null, bool $documentSecurity = true): Document
     {
         foreach ($attributes as &$attribute) {
-            if (in_array($attribute['type'], Database::SPATIAL_TYPES)) {
+            if (in_array($attribute['type'], self::ATTRIBUTE_FILTER_TYPES)) {
                 $existingFilters = $attribute['filters'] ?? [];
                 if (!is_array($existingFilters)) {
                     $existingFilters = [$existingFilters];
@@ -1400,7 +1671,7 @@ class Database
                         $isArray = $collectionAttribute->getAttribute('array', false);
                         if ($isArray) {
                             if ($this->adapter->getMaxIndexLength() > 0) {
-                                $lengths[$i] = self::ARRAY_INDEX_LENGTH;
+                                $lengths[$i] = self::MAX_ARRAY_INDEX_LENGTH;
                             }
                             $orders[$i] = null;
                         }
@@ -1426,12 +1697,17 @@ class Database
         if ($this->validate) {
             $validator = new IndexValidator(
                 $attributes,
+                [],
                 $this->adapter->getMaxIndexLength(),
                 $this->adapter->getInternalIndexesKeys(),
                 $this->adapter->getSupportForIndexArray(),
-                $this->adapter->getSupportForSpatialAttributes(),
                 $this->adapter->getSupportForSpatialIndexNull(),
                 $this->adapter->getSupportForSpatialIndexOrder(),
+                $this->adapter->getSupportForVectors(),
+                $this->adapter->getSupportForAttributes(),
+                $this->adapter->getSupportForMultipleFulltextIndexes(),
+                $this->adapter->getSupportForIdenticalIndexes(),
+                $this->adapter->getSupportForObject(),
             );
             foreach ($indexes as $index) {
                 if (!$validator->isValid($index)) {
@@ -1462,8 +1738,11 @@ class Database
             }
         }
 
+        $created = false;
+
         try {
             $this->adapter->createCollection($id, $attributes, $indexes);
+            $created = true;
         } catch (DuplicateException $e) {
             // HACK: Metadata should still be updated, can be removed when null tenant collections are supported.
             if (!$this->adapter->getSharedTables() || !$this->isMigrating()) {
@@ -1475,9 +1754,24 @@ class Database
             return new Document(self::COLLECTION);
         }
 
-        $createdCollection = $this->silent(fn () => $this->createDocument(self::METADATA, $collection));
+        try {
+            $createdCollection = $this->silent(fn () => $this->createDocument(self::METADATA, $collection));
+        } catch (\Throwable $e) {
+            if ($created) {
+                try {
+                    $this->cleanupCollection($id);
+                } catch (\Throwable $e) {
+                    Console::error("Failed to rollback collection '{$id}': " . $e->getMessage());
+                }
+            }
+            throw new DatabaseException("Failed to create collection metadata for '{$id}': " . $e->getMessage(), previous: $e);
+        }
 
-        $this->trigger(self::EVENT_COLLECTION_CREATE, $createdCollection);
+        try {
+            $this->trigger(self::EVENT_COLLECTION_CREATE, $createdCollection);
+        } catch (\Throwable $e) {
+            // Ignore
+        }
 
         return $createdCollection;
     }
@@ -1521,7 +1815,11 @@ class Database
 
         $collection = $this->silent(fn () => $this->updateDocument(self::METADATA, $collection->getId(), $collection));
 
-        $this->trigger(self::EVENT_COLLECTION_UPDATE, $collection);
+        try {
+            $this->trigger(self::EVENT_COLLECTION_UPDATE, $collection);
+        } catch (\Throwable $e) {
+            // Ignore
+        }
 
         return $collection;
     }
@@ -1547,7 +1845,11 @@ class Database
             return new Document();
         }
 
-        $this->trigger(self::EVENT_COLLECTION_READ, $collection);
+        try {
+            $this->trigger(self::EVENT_COLLECTION_READ, $collection);
+        } catch (\Throwable $e) {
+            // Ignore
+        }
 
         return $collection;
     }
@@ -1568,7 +1870,11 @@ class Database
             Query::offset($offset)
         ]));
 
-        $this->trigger(self::EVENT_COLLECTION_LIST, $result);
+        try {
+            $this->trigger(self::EVENT_COLLECTION_LIST, $result);
+        } catch (\Throwable $e) {
+            // Ignore
+        }
 
         return $result;
     }
@@ -1678,7 +1984,11 @@ class Database
         }
 
         if ($deleted) {
-            $this->trigger(self::EVENT_COLLECTION_DELETE, $collection);
+            try {
+                $this->trigger(self::EVENT_COLLECTION_DELETE, $collection);
+            } catch (\Throwable $e) {
+                // Ignore
+            }
         }
 
         $this->purgeCachedCollection($id);
@@ -1717,7 +2027,8 @@ class Database
         if ($collection->isEmpty()) {
             throw new NotFoundException('Collection not found');
         }
-        if (in_array($type, Database::SPATIAL_TYPES)) {
+
+        if (in_array($type, self::ATTRIBUTE_FILTER_TYPES)) {
             $filters[] = $type;
             $filters = array_unique($filters);
         }
@@ -1736,11 +2047,7 @@ class Database
             $filters
         );
 
-        $collection->setAttribute(
-            'attributes',
-            $attribute,
-            Document::SET_TYPE_APPEND
-        );
+        $created = false;
 
         try {
             $created = $this->adapter->createAttribute($collection->getId(), $id, $type, $size, $signed, $array, $required);
@@ -1755,14 +2062,32 @@ class Database
             }
         }
 
-        if ($collection->getId() !== self::METADATA) {
-            $this->silent(fn () => $this->updateDocument(self::METADATA, $collection->getId(), $collection));
+        $collection->setAttribute('attributes', $attribute, Document::SET_TYPE_APPEND);
+
+        $this->updateMetadata(
+            collection: $collection,
+            rollbackOperation: fn () => $this->cleanupAttribute($collection->getId(), $id),
+            shouldRollback: $created,
+            operationDescription: "attribute creation '{$id}'"
+        );
+
+        $this->withRetries(fn () => $this->purgeCachedCollection($collection->getId()));
+        $this->withRetries(fn () => $this->purgeCachedDocumentInternal(self::METADATA, $collection->getId()));
+
+        try {
+            $this->trigger(self::EVENT_DOCUMENT_PURGE, new Document([
+                '$id' => $collection->getId(),
+                '$collection' => self::METADATA
+            ]));
+        } catch (\Throwable $e) {
+            // Ignore
         }
 
-        $this->purgeCachedCollection($collection->getId());
-        $this->purgeCachedDocument(self::METADATA, $collection->getId());
-
-        $this->trigger(self::EVENT_ATTRIBUTE_CREATE, $attribute);
+        try {
+            $this->trigger(self::EVENT_ATTRIBUTE_CREATE, $attribute);
+        } catch (\Throwable $e) {
+            // Ignore
+        }
 
         return true;
     }
@@ -1840,14 +2165,10 @@ class Database
                 $attribute['filters']
             );
 
-            $collection->setAttribute(
-                'attributes',
-                $attributeDocument,
-                Document::SET_TYPE_APPEND
-            );
-
             $attributeDocuments[] = $attributeDocument;
         }
+
+        $created = false;
 
         try {
             $created = $this->adapter->createAttributes($collection->getId(), $attributes);
@@ -1863,14 +2184,35 @@ class Database
             }
         }
 
-        if ($collection->getId() !== self::METADATA) {
-            $this->silent(fn () => $this->updateDocument(self::METADATA, $collection->getId(), $collection));
+        foreach ($attributeDocuments as $attributeDocument) {
+            $collection->setAttribute('attributes', $attributeDocument, Document::SET_TYPE_APPEND);
         }
 
-        $this->purgeCachedCollection($collection->getId());
-        $this->purgeCachedDocument(self::METADATA, $collection->getId());
+        $this->updateMetadata(
+            collection: $collection,
+            rollbackOperation: fn () => $this->cleanupAttributes($collection->getId(), $attributeDocuments),
+            shouldRollback: $created,
+            operationDescription: 'attributes creation',
+            rollbackReturnsErrors: true
+        );
 
-        $this->trigger(self::EVENT_ATTRIBUTE_CREATE, $attributeDocuments);
+        $this->withRetries(fn () => $this->purgeCachedCollection($collection->getId()));
+        $this->withRetries(fn () => $this->purgeCachedDocumentInternal(self::METADATA, $collection->getId()));
+
+        try {
+            $this->trigger(self::EVENT_DOCUMENT_PURGE, new Document([
+                '$id' => $collection->getId(),
+                '$collection' => self::METADATA
+            ]));
+        } catch (\Throwable $e) {
+            // Ignore
+        }
+
+        try {
+            $this->trigger(self::EVENT_ATTRIBUTE_CREATE, $attributeDocuments);
+        } catch (\Throwable $e) {
+            // Ignore
+        }
 
         return true;
     }
@@ -1971,6 +2313,17 @@ class Database
             case self::VAR_DATETIME:
             case self::VAR_RELATIONSHIP:
                 break;
+            case self::VAR_OBJECT:
+                if (!$this->adapter->getSupportForObject()) {
+                    throw new DatabaseException('Object attributes are not supported');
+                }
+                if (!empty($size)) {
+                    throw new DatabaseException('Size must be empty for object attributes');
+                }
+                if (!empty($array)) {
+                    throw new DatabaseException('Object attributes cannot be arrays');
+                }
+                break;
             case self::VAR_POINT:
             case self::VAR_LINESTRING:
             case self::VAR_POLYGON:
@@ -1985,8 +2338,54 @@ class Database
                     throw new DatabaseException('Spatial attributes cannot be arrays');
                 }
                 break;
+            case self::VAR_VECTOR:
+                if (!$this->adapter->getSupportForVectors()) {
+                    throw new DatabaseException('Vector types are not supported by the current database');
+                }
+                if ($array) {
+                    throw new DatabaseException('Vector type cannot be an array');
+                }
+                if ($size <= 0) {
+                    throw new DatabaseException('Vector dimensions must be a positive integer');
+                }
+                if ($size > self::MAX_VECTOR_DIMENSIONS) {
+                    throw new DatabaseException('Vector dimensions cannot exceed ' . self::MAX_VECTOR_DIMENSIONS);
+                }
+
+                // Validate default value if provided
+                if ($default !== null) {
+                    if (!is_array($default)) {
+                        throw new DatabaseException('Vector default value must be an array');
+                    }
+                    if (count($default) !== $size) {
+                        throw new DatabaseException('Vector default value must have exactly ' . $size . ' elements');
+                    }
+                    foreach ($default as $component) {
+                        if (!is_numeric($component)) {
+                            throw new DatabaseException('Vector default value must contain only numeric elements');
+                        }
+                    }
+                }
+                break;
             default:
-                throw new DatabaseException('Unknown attribute type: ' . $type . '. Must be one of ' . self::VAR_STRING . ', ' . self::VAR_INTEGER . ', ' . self::VAR_FLOAT . ', ' . self::VAR_BOOLEAN . ', ' . self::VAR_DATETIME . ', ' . self::VAR_RELATIONSHIP . ', ' . self::VAR_POINT . ', ' . self::VAR_LINESTRING . ', ' . self::VAR_POLYGON);
+                $supportedTypes = [
+                    self::VAR_STRING,
+                    self::VAR_INTEGER,
+                    self::VAR_FLOAT,
+                    self::VAR_BOOLEAN,
+                    self::VAR_DATETIME,
+                    self::VAR_RELATIONSHIP
+                ];
+                if ($this->adapter->getSupportForVectors()) {
+                    $supportedTypes[] = self::VAR_VECTOR;
+                }
+                if ($this->adapter->getSupportForSpatialAttributes()) {
+                    \array_push($supportedTypes, ...self::SPATIAL_TYPES);
+                }
+                if ($this->adapter->getSupportForObject()) {
+                    $supportedTypes[] = self::VAR_OBJECT;
+                }
+                throw new DatabaseException('Unknown attribute type: ' . $type . '. Must be one of ' . implode(', ', $supportedTypes));
         }
 
         // Only execute when $default is given
@@ -2035,8 +2434,8 @@ class Database
         }
 
         if ($defaultType === 'array') {
-            // spatial types require the array itself
-            if (!in_array($type, Database::SPATIAL_TYPES)) {
+            // Spatial types require the array itself
+            if (!in_array($type, Database::SPATIAL_TYPES) && $type != Database::VAR_OBJECT) {
                 foreach ($default as $value) {
                     $this->validateDefaultTypes($type, $value);
                 }
@@ -2058,16 +2457,28 @@ class Database
                     throw new DatabaseException('Default value ' . $default . ' does not match given type ' . $type);
                 }
                 break;
-            case self::VAR_POINT:
-            case self::VAR_LINESTRING:
-            case self::VAR_POLYGON:
-                // Spatial types expect arrays as default values
-                if ($defaultType !== 'array') {
-                    throw new DatabaseException('Default value for spatial type ' . $type . ' must be an array');
+            case self::VAR_VECTOR:
+                // When validating individual vector components (from recursion), they should be numeric
+                if ($defaultType !== 'double' && $defaultType !== 'integer') {
+                    throw new DatabaseException('Vector components must be numeric values (float or integer)');
                 }
-                // no break
+                break;
             default:
-                throw new DatabaseException('Unknown attribute type: ' . $type . '. Must be one of ' . self::VAR_STRING . ', ' . self::VAR_INTEGER . ', ' . self::VAR_FLOAT . ', ' . self::VAR_BOOLEAN . ', ' . self::VAR_DATETIME . ', ' . self::VAR_RELATIONSHIP . ', ' . self::VAR_POINT . ', ' . self::VAR_LINESTRING . ', ' . self::VAR_POLYGON);
+                $supportedTypes = [
+                    self::VAR_STRING,
+                    self::VAR_INTEGER,
+                    self::VAR_FLOAT,
+                    self::VAR_BOOLEAN,
+                    self::VAR_DATETIME,
+                    self::VAR_RELATIONSHIP
+                ];
+                if ($this->adapter->getSupportForVectors()) {
+                    $supportedTypes[] = self::VAR_VECTOR;
+                }
+                if ($this->adapter->getSupportForSpatialAttributes()) {
+                    \array_push($supportedTypes, ...self::SPATIAL_TYPES);
+                }
+                throw new DatabaseException('Unknown attribute type: ' . $type . '. Must be one of ' . implode(', ', $supportedTypes));
         }
     }
 
@@ -2100,12 +2511,14 @@ class Database
         // Execute update from callback
         $updateCallback($indexes[$index], $collection, $index);
 
-        // Save
         $collection->setAttribute('indexes', $indexes);
 
-        $this->silent(fn () => $this->updateDocument(self::METADATA, $collection->getId(), $collection));
-
-        $this->trigger(self::EVENT_ATTRIBUTE_UPDATE, $indexes[$index]);
+        $this->updateMetadata(
+            collection: $collection,
+            rollbackOperation: null,
+            shouldRollback: false,
+            operationDescription: "index metadata update '{$id}'"
+        );
 
         return $indexes[$index];
     }
@@ -2139,12 +2552,20 @@ class Database
         // Execute update from callback
         $updateCallback($attributes[$index], $collection, $index);
 
-        // Save
         $collection->setAttribute('attributes', $attributes);
 
-        $this->silent(fn () => $this->updateDocument(self::METADATA, $collection->getId(), $collection));
+        $this->updateMetadata(
+            collection: $collection,
+            rollbackOperation: null,
+            shouldRollback: false,
+            operationDescription: "attribute metadata update '{$id}'"
+        );
 
-        $this->trigger(self::EVENT_ATTRIBUTE_UPDATE, $attributes[$index]);
+        try {
+            $this->trigger(self::EVENT_ATTRIBUTE_UPDATE, $attributes[$index]);
+        } catch (\Throwable $e) {
+            // Ignore
+        }
 
         return $attributes[$index];
     }
@@ -2264,203 +2685,323 @@ class Database
      */
     public function updateAttribute(string $collection, string $id, ?string $type = null, ?int $size = null, ?bool $required = null, mixed $default = null, ?bool $signed = null, ?bool $array = null, ?string $format = null, ?array $formatOptions = null, ?array $filters = null, ?string $newKey = null): Document
     {
-        return $this->updateAttributeMeta($collection, $id, function ($attribute, $collectionDoc, $attributeIndex) use ($collection, $id, $type, $size, $required, $default, $signed, $array, $format, $formatOptions, $filters, $newKey) {
-            $altering = !\is_null($type)
-                || !\is_null($size)
-                || !\is_null($signed)
-                || !\is_null($array)
-                || !\is_null($newKey);
-            $type ??= $attribute->getAttribute('type');
-            $size ??= $attribute->getAttribute('size');
-            $signed ??= $attribute->getAttribute('signed');
-            $required ??= $attribute->getAttribute('required');
-            $default ??= $attribute->getAttribute('default');
-            $array ??= $attribute->getAttribute('array');
-            $format ??= $attribute->getAttribute('format');
-            $formatOptions ??= $attribute->getAttribute('formatOptions');
-            $filters ??= $attribute->getAttribute('filters');
+        $collectionDoc = $this->silent(fn () => $this->getCollection($collection));
 
-            if ($required === true && !\is_null($default)) {
-                $default = null;
-            }
+        if ($collectionDoc->getId() === self::METADATA) {
+            throw new DatabaseException('Cannot update metadata attributes');
+        }
 
-            // we need to alter table attribute type to NOT NULL/NULL for change in required
-            if (!$this->adapter->getSupportForSpatialIndexNull() && in_array($type, Database::SPATIAL_TYPES)) {
-                $altering = true;
-            }
+        $attributes = $collectionDoc->getAttribute('attributes', []);
+        $attributeIndex = \array_search($id, \array_map(fn ($attribute) => $attribute['$id'], $attributes));
 
-            switch ($type) {
-                case self::VAR_STRING:
-                    if (empty($size)) {
-                        throw new DatabaseException('Size length is required');
-                    }
+        if ($attributeIndex === false) {
+            throw new NotFoundException('Attribute not found');
+        }
 
-                    if ($size > $this->adapter->getLimitForString()) {
-                        throw new DatabaseException('Max size allowed for string is: ' . number_format($this->adapter->getLimitForString()));
-                    }
-                    break;
+        $attribute = $attributes[$attributeIndex];
 
-                case self::VAR_INTEGER:
-                    $limit = ($signed) ? $this->adapter->getLimitForInt() / 2 : $this->adapter->getLimitForInt();
-                    if ($size > $limit) {
-                        throw new DatabaseException('Max size allowed for int is: ' . number_format($limit));
-                    }
-                    break;
-                case self::VAR_FLOAT:
-                case self::VAR_BOOLEAN:
-                case self::VAR_DATETIME:
-                    if (!empty($size)) {
-                        throw new DatabaseException('Size must be empty');
-                    }
-                    break;
+        $originalType = $attribute->getAttribute('type');
+        $originalSize = $attribute->getAttribute('size');
+        $originalSigned = $attribute->getAttribute('signed');
+        $originalArray = $attribute->getAttribute('array');
+        $originalRequired = $attribute->getAttribute('required');
+        $originalKey = $attribute->getAttribute('key');
 
-                case self::VAR_POINT:
-                case self::VAR_LINESTRING:
-                case self::VAR_POLYGON:
-                    if (!$this->adapter->getSupportForSpatialAttributes()) {
-                        throw new DatabaseException('Spatial attributes are not supported');
-                    }
-                    if (!empty($size)) {
-                        throw new DatabaseException('Size must be empty for spatial attributes');
-                    }
-                    if (!empty($array)) {
-                        throw new DatabaseException('Spatial attributes cannot be arrays');
-                    }
-                    break;
-                default:
-                    throw new DatabaseException('Unknown attribute type: ' . $type . '. Must be one of ' . self::VAR_STRING . ', ' . self::VAR_INTEGER . ', ' . self::VAR_FLOAT . ', ' . self::VAR_BOOLEAN . ', ' . self::VAR_DATETIME . ', ' . self::VAR_RELATIONSHIP);
-            }
+        $originalIndexes = [];
+        foreach ($collectionDoc->getAttribute('indexes', []) as $index) {
+            $originalIndexes[] = clone $index;
+        }
 
-            /** Ensure required filters for the attribute are passed */
-            $requiredFilters = $this->getRequiredFilters($type);
-            if (!empty(array_diff($requiredFilters, $filters))) {
-                throw new DatabaseException("Attribute of type: $type requires the following filters: " . implode(",", $requiredFilters));
-            }
+        $altering = !\is_null($type)
+            || !\is_null($size)
+            || !\is_null($signed)
+            || !\is_null($array)
+            || !\is_null($newKey);
+        $type ??= $attribute->getAttribute('type');
+        $size ??= $attribute->getAttribute('size');
+        $signed ??= $attribute->getAttribute('signed');
+        $required ??= $attribute->getAttribute('required');
+        $default ??= $attribute->getAttribute('default');
+        $array ??= $attribute->getAttribute('array');
+        $format ??= $attribute->getAttribute('format');
+        $formatOptions ??= $attribute->getAttribute('formatOptions');
+        $filters ??= $attribute->getAttribute('filters');
 
-            if ($format) {
-                if (!Structure::hasFormat($format, $type)) {
-                    throw new DatabaseException('Format ("' . $format . '") not available for this attribute type ("' . $type . '")');
-                }
-            }
+        if ($required === true && !\is_null($default)) {
+            $default = null;
+        }
 
-            if (!\is_null($default)) {
-                if ($required) {
-                    throw new DatabaseException('Cannot set a default value on a required attribute');
+        // we need to alter table attribute type to NOT NULL/NULL for change in required
+        if (!$this->adapter->getSupportForSpatialIndexNull() && in_array($type, Database::SPATIAL_TYPES)) {
+            $altering = true;
+        }
+
+        switch ($type) {
+            case self::VAR_STRING:
+                if (empty($size)) {
+                    throw new DatabaseException('Size length is required');
                 }
 
-                $this->validateDefaultTypes($type, $default);
-            }
-
-            $attribute
-                ->setAttribute('$id', $newKey ?? $id)
-                ->setattribute('key', $newKey ?? $id)
-                ->setAttribute('type', $type)
-                ->setAttribute('size', $size)
-                ->setAttribute('signed', $signed)
-                ->setAttribute('array', $array)
-                ->setAttribute('format', $format)
-                ->setAttribute('formatOptions', $formatOptions)
-                ->setAttribute('filters', $filters)
-                ->setAttribute('required', $required)
-                ->setAttribute('default', $default);
-
-            $attributes = $collectionDoc->getAttribute('attributes');
-            $attributes[$attributeIndex] = $attribute;
-            $collectionDoc->setAttribute('attributes', $attributes, Document::SET_TYPE_ASSIGN);
-
-            if (
-                $this->adapter->getDocumentSizeLimit() > 0 &&
-                $this->adapter->getAttributeWidth($collectionDoc) >= $this->adapter->getDocumentSizeLimit()
-            ) {
-                throw new LimitException('Row width limit reached. Cannot update attribute.');
-            }
-
-            if (in_array($type, self::SPATIAL_TYPES, true) && !$this->adapter->getSupportForSpatialIndexNull()) {
-                $attributeMap = [];
-                foreach ($attributes as $attrDoc) {
-                    $key = \strtolower($attrDoc->getAttribute('key', $attrDoc->getAttribute('$id')));
-                    $attributeMap[$key] = $attrDoc;
+                if ($size > $this->adapter->getLimitForString()) {
+                    throw new DatabaseException('Max size allowed for string is: ' . number_format($this->adapter->getLimitForString()));
                 }
+                break;
 
-                $indexes = $collectionDoc->getAttribute('indexes', []);
-                foreach ($indexes as $index) {
-                    if ($index->getAttribute('type') !== self::INDEX_SPATIAL) {
+            case self::VAR_INTEGER:
+                $limit = ($signed) ? $this->adapter->getLimitForInt() / 2 : $this->adapter->getLimitForInt();
+                if ($size > $limit) {
+                    throw new DatabaseException('Max size allowed for int is: ' . number_format($limit));
+                }
+                break;
+            case self::VAR_FLOAT:
+            case self::VAR_BOOLEAN:
+            case self::VAR_DATETIME:
+                if (!empty($size)) {
+                    throw new DatabaseException('Size must be empty');
+                }
+                break;
+            case self::VAR_OBJECT:
+                if (!$this->adapter->getSupportForObject()) {
+                    throw new DatabaseException('Object attributes are not supported');
+                }
+                if (!empty($size)) {
+                    throw new DatabaseException('Size must be empty for object attributes');
+                }
+                if (!empty($array)) {
+                    throw new DatabaseException('Object attributes cannot be arrays');
+                }
+                break;
+            case self::VAR_POINT:
+            case self::VAR_LINESTRING:
+            case self::VAR_POLYGON:
+                if (!$this->adapter->getSupportForSpatialAttributes()) {
+                    throw new DatabaseException('Spatial attributes are not supported');
+                }
+                if (!empty($size)) {
+                    throw new DatabaseException('Size must be empty for spatial attributes');
+                }
+                if (!empty($array)) {
+                    throw new DatabaseException('Spatial attributes cannot be arrays');
+                }
+                break;
+            case self::VAR_VECTOR:
+                if (!$this->adapter->getSupportForVectors()) {
+                    throw new DatabaseException('Vector types are not supported by the current database');
+                }
+                if ($array) {
+                    throw new DatabaseException('Vector type cannot be an array');
+                }
+                if ($size <= 0) {
+                    throw new DatabaseException('Vector dimensions must be a positive integer');
+                }
+                if ($size > self::MAX_VECTOR_DIMENSIONS) {
+                    throw new DatabaseException('Vector dimensions cannot exceed ' . self::MAX_VECTOR_DIMENSIONS);
+                }
+                if ($default !== null) {
+                    if (!\is_array($default)) {
+                        throw new DatabaseException('Vector default value must be an array');
+                    }
+                    if (\count($default) !== $size) {
+                        throw new DatabaseException('Vector default value must have exactly ' . $size . ' elements');
+                    }
+                    foreach ($default as $component) {
+                        if (!\is_int($component) && !\is_float($component)) {
+                            throw new DatabaseException('Vector default value must contain only numeric elements');
+                        }
+                    }
+                }
+                break;
+            default:
+                $supportedTypes = [
+                    self::VAR_STRING,
+                    self::VAR_INTEGER,
+                    self::VAR_FLOAT,
+                    self::VAR_BOOLEAN,
+                    self::VAR_DATETIME,
+                    self::VAR_RELATIONSHIP
+                ];
+                if ($this->adapter->getSupportForVectors()) {
+                    $supportedTypes[] = self::VAR_VECTOR;
+                }
+                if ($this->adapter->getSupportForSpatialAttributes()) {
+                    \array_push($supportedTypes, ...self::SPATIAL_TYPES);
+                }
+                throw new DatabaseException('Unknown attribute type: ' . $type . '. Must be one of ' . implode(', ', $supportedTypes));
+        }
+
+        /** Ensure required filters for the attribute are passed */
+        $requiredFilters = $this->getRequiredFilters($type);
+        if (!empty(array_diff($requiredFilters, $filters))) {
+            throw new DatabaseException("Attribute of type: $type requires the following filters: " . implode(",", $requiredFilters));
+        }
+
+        if ($format) {
+            if (!Structure::hasFormat($format, $type)) {
+                throw new DatabaseException('Format ("' . $format . '") not available for this attribute type ("' . $type . '")');
+            }
+        }
+
+        if (!\is_null($default)) {
+            if ($required) {
+                throw new DatabaseException('Cannot set a default value on a required attribute');
+            }
+
+            $this->validateDefaultTypes($type, $default);
+        }
+
+        $attribute
+            ->setAttribute('$id', $newKey ?? $id)
+            ->setattribute('key', $newKey ?? $id)
+            ->setAttribute('type', $type)
+            ->setAttribute('size', $size)
+            ->setAttribute('signed', $signed)
+            ->setAttribute('array', $array)
+            ->setAttribute('format', $format)
+            ->setAttribute('formatOptions', $formatOptions)
+            ->setAttribute('filters', $filters)
+            ->setAttribute('required', $required)
+            ->setAttribute('default', $default);
+
+        $attributes = $collectionDoc->getAttribute('attributes');
+        $attributes[$attributeIndex] = $attribute;
+        $collectionDoc->setAttribute('attributes', $attributes, Document::SET_TYPE_ASSIGN);
+
+        if (
+            $this->adapter->getDocumentSizeLimit() > 0 &&
+            $this->adapter->getAttributeWidth($collectionDoc) >= $this->adapter->getDocumentSizeLimit()
+        ) {
+            throw new LimitException('Row width limit reached. Cannot update attribute.');
+        }
+
+        if (in_array($type, self::SPATIAL_TYPES, true) && !$this->adapter->getSupportForSpatialIndexNull()) {
+            $attributeMap = [];
+            foreach ($attributes as $attrDoc) {
+                $key = \strtolower($attrDoc->getAttribute('key', $attrDoc->getAttribute('$id')));
+                $attributeMap[$key] = $attrDoc;
+            }
+
+            $indexes = $collectionDoc->getAttribute('indexes', []);
+            foreach ($indexes as $index) {
+                if ($index->getAttribute('type') !== self::INDEX_SPATIAL) {
+                    continue;
+                }
+                $indexAttributes = $index->getAttribute('attributes', []);
+                foreach ($indexAttributes as $attributeName) {
+                    $lookup = \strtolower($attributeName);
+                    if (!isset($attributeMap[$lookup])) {
                         continue;
                     }
-                    $indexAttributes = $index->getAttribute('attributes', []);
-                    foreach ($indexAttributes as $attributeName) {
-                        $lookup = \strtolower($attributeName);
-                        if (!isset($attributeMap[$lookup])) {
-                            continue;
-                        }
-                        $attrDoc = $attributeMap[$lookup];
-                        $attrType = $attrDoc->getAttribute('type');
-                        $attrRequired = (bool)$attrDoc->getAttribute('required', false);
+                    $attrDoc = $attributeMap[$lookup];
+                    $attrType = $attrDoc->getAttribute('type');
+                    $attrRequired = (bool)$attrDoc->getAttribute('required', false);
 
-                        if (in_array($attrType, self::SPATIAL_TYPES, true) && !$attrRequired) {
-                            throw new IndexException('Spatial indexes do not allow null values. Mark the attribute "' . $attributeName . '" as required or create the index on a column with no null values.');
-                        }
+                    if (in_array($attrType, self::SPATIAL_TYPES, true) && !$attrRequired) {
+                        throw new IndexException('Spatial indexes do not allow null values. Mark the attribute "' . $attributeName . '" as required or create the index on a column with no null values.');
                     }
                 }
             }
+        }
 
-            if ($altering) {
-                $indexes = $collectionDoc->getAttribute('indexes');
+        $updated = false;
 
-                if (!\is_null($newKey) && $id !== $newKey) {
-                    foreach ($indexes as $index) {
-                        if (in_array($id, $index['attributes'])) {
-                            $index['attributes'] = array_map(function ($attribute) use ($id, $newKey) {
-                                return $attribute === $id ? $newKey : $attribute;
-                            }, $index['attributes']);
-                        }
-                    }
+        if ($altering) {
+            $indexes = $collectionDoc->getAttribute('indexes');
 
-                    /**
-                     * Check index dependency if we are changing the key
-                     */
-                    $validator = new IndexDependencyValidator(
-                        $collectionDoc->getAttribute('indexes', []),
-                        $this->adapter->getSupportForCastIndexArray(),
-                    );
-
-                    if (!$validator->isValid($attribute)) {
-                        throw new DependencyException($validator->getDescription());
+            if (!\is_null($newKey) && $id !== $newKey) {
+                foreach ($indexes as $index) {
+                    if (in_array($id, $index['attributes'])) {
+                        $index['attributes'] = array_map(function ($attribute) use ($id, $newKey) {
+                            return $attribute === $id ? $newKey : $attribute;
+                        }, $index['attributes']);
                     }
                 }
 
                 /**
-                 * Since we allow changing type & size we need to validate index length
+                 * Check index dependency if we are changing the key
                  */
-                if ($this->validate) {
-                    $validator = new IndexValidator(
-                        $attributes,
-                        $this->adapter->getMaxIndexLength(),
-                        $this->adapter->getInternalIndexesKeys(),
-                        $this->adapter->getSupportForIndexArray(),
-                        $this->adapter->getSupportForSpatialAttributes(),
-                        $this->adapter->getSupportForSpatialIndexNull(),
-                        $this->adapter->getSupportForSpatialIndexOrder(),
-                    );
+                $validator = new IndexDependencyValidator(
+                    $collectionDoc->getAttribute('indexes', []),
+                    $this->adapter->getSupportForCastIndexArray(),
+                );
 
-                    foreach ($indexes as $index) {
-                        if (!$validator->isValid($index)) {
-                            throw new IndexException($validator->getDescription());
-                        }
-                    }
+                if (!$validator->isValid($attribute)) {
+                    throw new DependencyException($validator->getDescription());
                 }
-
-                $updated = $this->adapter->updateAttribute($collection, $id, $type, $size, $signed, $array, $newKey, $required);
-
-                if (!$updated) {
-                    throw new DatabaseException('Failed to update attribute');
-                }
-
-                $this->purgeCachedCollection($collection);
             }
 
-            $this->purgeCachedDocument(self::METADATA, $collection);
-        });
+            /**
+             * Since we allow changing type & size we need to validate index length
+             */
+            if ($this->validate) {
+                $validator = new IndexValidator(
+                    $attributes,
+                    $originalIndexes,
+                    $this->adapter->getMaxIndexLength(),
+                    $this->adapter->getInternalIndexesKeys(),
+                    $this->adapter->getSupportForIndexArray(),
+                    $this->adapter->getSupportForSpatialIndexNull(),
+                    $this->adapter->getSupportForSpatialIndexOrder(),
+                    $this->adapter->getSupportForVectors(),
+                    $this->adapter->getSupportForAttributes(),
+                    $this->adapter->getSupportForMultipleFulltextIndexes(),
+                    $this->adapter->getSupportForIdenticalIndexes(),
+                    $this->adapter->getSupportForObject(),
+                );
+
+                foreach ($indexes as $index) {
+                    if (!$validator->isValid($index)) {
+                        throw new IndexException($validator->getDescription());
+                    }
+                }
+            }
+
+            $updated = $this->adapter->updateAttribute($collection, $id, $type, $size, $signed, $array, $newKey, $required);
+
+            if (!$updated) {
+                throw new DatabaseException('Failed to update attribute');
+            }
+        }
+
+        $collectionDoc->setAttribute('attributes', $attributes);
+
+        $this->updateMetadata(
+            collection: $collectionDoc,
+            rollbackOperation: fn () => $this->adapter->updateAttribute(
+                $collection,
+                $newKey ?? $id,
+                $originalType,
+                $originalSize,
+                $originalSigned,
+                $originalArray,
+                $originalKey,
+                $originalRequired
+            ),
+            shouldRollback: $updated,
+            operationDescription: "attribute update '{$id}'",
+            silentRollback: true
+        );
+
+        if ($altering) {
+            $this->withRetries(fn () => $this->purgeCachedCollection($collection));
+        }
+        $this->withRetries(fn () => $this->purgeCachedDocumentInternal(self::METADATA, $collection));
+
+        try {
+            $this->trigger(self::EVENT_DOCUMENT_PURGE, new Document([
+                '$id' => $collection,
+                '$collection' => self::METADATA
+            ]));
+        } catch (\Throwable $e) {
+            // Ignore
+        }
+
+        try {
+            $this->trigger(self::EVENT_ATTRIBUTE_UPDATE, $attribute);
+        } catch (\Throwable $e) {
+            // Ignore
+        }
+
+        return $attribute;
     }
 
     /**
@@ -2554,25 +3095,43 @@ class Database
             }
         }
 
+        $collection->setAttribute('attributes', \array_values($attributes));
+        $collection->setAttribute('indexes', \array_values($indexes));
+
+        $shouldRollback = false;
         try {
             if (!$this->adapter->deleteAttribute($collection->getId(), $id)) {
                 throw new DatabaseException('Failed to delete attribute');
             }
+            $shouldRollback = true;
         } catch (NotFoundException) {
             // Ignore
         }
 
-        $collection->setAttribute('attributes', \array_values($attributes));
-        $collection->setAttribute('indexes', \array_values($indexes));
+        $this->updateMetadata(
+            collection: $collection,
+            rollbackOperation: null,
+            shouldRollback: false,
+            operationDescription: "attribute deletion '{$id}'"
+        );
 
-        if ($collection->getId() !== self::METADATA) {
-            $this->silent(fn () => $this->updateDocument(self::METADATA, $collection->getId(), $collection));
+        $this->withRetries(fn () => $this->purgeCachedCollection($collection->getId()));
+        $this->withRetries(fn () => $this->purgeCachedDocumentInternal(self::METADATA, $collection->getId()));
+
+        try {
+            $this->trigger(self::EVENT_DOCUMENT_PURGE, new Document([
+                '$id' => $collection->getId(),
+                '$collection' => self::METADATA
+            ]));
+        } catch (\Throwable $e) {
+            // Ignore
         }
 
-        $this->purgeCachedCollection($collection->getId());
-        $this->purgeCachedDocument(self::METADATA, $collection->getId());
-
-        $this->trigger(self::EVENT_ATTRIBUTE_DELETE, $attribute);
+        try {
+            $this->trigger(self::EVENT_ATTRIBUTE_DELETE, $attribute);
+        } catch (\Throwable $e) {
+            // Ignore
+        }
 
         return true;
     }
@@ -2642,18 +3201,142 @@ class Database
             $index->setAttribute('attributes', $indexAttributes);
         }
 
-        $renamed = $this->adapter->renameAttribute($collection->getId(), $old, $new);
+        $renamed = false;
+        try {
+            $renamed = $this->adapter->renameAttribute($collection->getId(), $old, $new);
+            if (!$renamed) {
+                throw new DatabaseException('Failed to rename attribute');
+            }
+        } catch (\Throwable $e) {
+            throw new DatabaseException("Failed to rename attribute '{$old}' to '{$new}': " . $e->getMessage(), previous: $e);
+        }
 
         $collection->setAttribute('attributes', $attributes);
         $collection->setAttribute('indexes', $indexes);
 
-        if ($collection->getId() !== self::METADATA) {
-            $this->silent(fn () => $this->updateDocument(self::METADATA, $collection->getId(), $collection));
+        $this->updateMetadata(
+            collection: $collection,
+            rollbackOperation: fn () => $this->adapter->renameAttribute($collection->getId(), $new, $old),
+            shouldRollback: $renamed,
+            operationDescription: "attribute rename '{$old}' to '{$new}'"
+        );
+
+        try {
+            $this->trigger(self::EVENT_ATTRIBUTE_UPDATE, $attribute);
+        } catch (\Throwable $e) {
+            // Ignore
         }
 
-        $this->trigger(self::EVENT_ATTRIBUTE_UPDATE, $attribute);
-
         return $renamed;
+    }
+
+    /**
+     * Cleanup (delete) a single attribute with retry logic
+     *
+     * @param string $collectionId The collection ID
+     * @param string $attributeId The attribute ID
+     * @param int $maxAttempts Maximum retry attempts
+     * @return void
+     * @throws DatabaseException If cleanup fails after all retries
+     */
+    private function cleanupAttribute(
+        string $collectionId,
+        string $attributeId,
+        int $maxAttempts = 3
+    ): void {
+        $this->cleanup(
+            fn () => $this->adapter->deleteAttribute($collectionId, $attributeId),
+            'attribute',
+            $attributeId,
+            $maxAttempts
+        );
+    }
+
+    /**
+     * Cleanup (delete) multiple attributes with retry logic
+     *
+     * @param string $collectionId The collection ID
+     * @param array<Document> $attributeDocuments The attribute documents to cleanup
+     * @param int $maxAttempts Maximum retry attempts per attribute
+     * @return array<string> Array of error messages for failed cleanups (empty if all succeeded)
+     */
+    private function cleanupAttributes(
+        string $collectionId,
+        array $attributeDocuments,
+        int $maxAttempts = 3
+    ): array {
+        $errors = [];
+
+        foreach ($attributeDocuments as $attributeDocument) {
+            try {
+                $this->cleanupAttribute($collectionId, $attributeDocument->getId(), $maxAttempts);
+            } catch (DatabaseException $e) {
+                // Continue cleaning up other attributes even if one fails
+                $errors[] = $e->getMessage();
+            }
+        }
+
+        return $errors;
+    }
+
+    /**
+     * Cleanup (delete) a collection with retry logic
+     *
+     * @param string $collectionId The collection ID
+     * @param int $maxAttempts Maximum retry attempts
+     * @return void
+     * @throws DatabaseException If cleanup fails after all retries
+     */
+    private function cleanupCollection(
+        string $collectionId,
+        int $maxAttempts = 3
+    ): void {
+        $this->cleanup(
+            fn () => $this->adapter->deleteCollection($collectionId),
+            'collection',
+            $collectionId,
+            $maxAttempts
+        );
+    }
+
+    /**
+     * Cleanup (delete) a relationship with retry logic
+     *
+     * @param string $collectionId The collection ID
+     * @param string $relatedCollectionId The related collection ID
+     * @param string $type The relationship type
+     * @param bool $twoWay Whether the relationship is two-way
+     * @param string $key The relationship key
+     * @param string $twoWayKey The two-way relationship key
+     * @param string $side The relationship side
+     * @param int $maxAttempts Maximum retry attempts
+     * @return void
+     * @throws DatabaseException If cleanup fails after all retries
+     */
+    private function cleanupRelationship(
+        string $collectionId,
+        string $relatedCollectionId,
+        string $type,
+        bool $twoWay,
+        string $key,
+        string $twoWayKey,
+        string $side = Database::RELATION_SIDE_PARENT,
+        int $maxAttempts = 3
+    ): void {
+        $this->cleanup(
+            fn () => $this->adapter->deleteRelationship(
+                $collectionId,
+                $relatedCollectionId,
+                $type,
+                $twoWay,
+                $key,
+                $twoWayKey,
+                $side
+            ),
+            'relationship',
+            $key,
+            $maxAttempts
+        );
     }
 
     /**
@@ -2750,11 +3433,10 @@ class Database
         $this->checkAttribute($collection, $relationship);
         $this->checkAttribute($relatedCollection, $twoWayRelationship);
 
-        $collection->setAttribute('attributes', $relationship, Document::SET_TYPE_APPEND);
-        $relatedCollection->setAttribute('attributes', $twoWayRelationship, Document::SET_TYPE_APPEND);
-
+        $junctionCollection = null;
         if ($type === self::RELATION_MANY_TO_MANY) {
-            $this->silent(fn () => $this->createCollection('_' . $collection->getSequence() . '_' . $relatedCollection->getSequence(), [
+            $junctionCollection = '_' . $collection->getSequence() . '_' . $relatedCollection->getSequence();
+            $this->silent(fn () => $this->createCollection($junctionCollection, [
                 new Document([
                     '$id' => $id,
                     'key' => $id,
@@ -2801,54 +3483,138 @@ class Database
         );
 
         if (!$created) {
+            if ($junctionCollection !== null) {
+                try {
+                    $this->silent(fn () => $this->cleanupCollection($junctionCollection));
+                } catch (\Throwable $e) {
+                    Console::error("Failed to cleanup junction collection '{$junctionCollection}': " . $e->getMessage());
+                }
+            }
             throw new DatabaseException('Failed to create relationship');
         }
 
-        $this->silent(function () use ($collection, $relatedCollection, $type, $twoWay, $id, $twoWayKey) {
+        $collection->setAttribute('attributes', $relationship, Document::SET_TYPE_APPEND);
+        $relatedCollection->setAttribute('attributes', $twoWayRelationship, Document::SET_TYPE_APPEND);
+
+        $this->silent(function () use ($collection, $relatedCollection, $type, $twoWay, $id, $twoWayKey, $junctionCollection) {
+            $indexesCreated = [];
             try {
                 $this->withTransaction(function () use ($collection, $relatedCollection) {
                     $this->updateDocument(self::METADATA, $collection->getId(), $collection);
                     $this->updateDocument(self::METADATA, $relatedCollection->getId(), $relatedCollection);
                 });
             } catch (\Throwable $e) {
-                $this->adapter->deleteRelationship(
-                    $collection->getId(),
-                    $relatedCollection->getId(),
-                    $type,
-                    $twoWay,
-                    $id,
-                    $twoWayKey,
-                    Database::RELATION_SIDE_PARENT
-                );
+                $this->rollbackAttributeMetadata($collection, [$id]);
+                $this->rollbackAttributeMetadata($relatedCollection, [$twoWayKey]);
+
+                try {
+                    $this->cleanupRelationship(
+                        $collection->getId(),
+                        $relatedCollection->getId(),
+                        $type,
+                        $twoWay,
+                        $id,
+                        $twoWayKey,
+                        Database::RELATION_SIDE_PARENT
+                    );
+                } catch (\Throwable $e) {
+                    Console::error("Failed to cleanup relationship '{$id}': " . $e->getMessage());
+                }
+
+                if ($junctionCollection !== null) {
+                    try {
+                        $this->cleanupCollection($junctionCollection);
+                    } catch (\Throwable $e) {
+                        Console::error("Failed to cleanup junction collection '{$junctionCollection}': " . $e->getMessage());
+                    }
+                }
 
                 throw new DatabaseException('Failed to create relationship: ' . $e->getMessage());
             }
 
             $indexKey = '_index_' . $id;
             $twoWayIndexKey = '_index_' . $twoWayKey;
+            $indexesCreated = [];
 
-            switch ($type) {
-                case self::RELATION_ONE_TO_ONE:
-                    $this->createIndex($collection->getId(), $indexKey, self::INDEX_UNIQUE, [$id]);
-                    if ($twoWay) {
-                        $this->createIndex($relatedCollection->getId(), $twoWayIndexKey, self::INDEX_UNIQUE, [$twoWayKey]);
+            try {
+                switch ($type) {
+                    case self::RELATION_ONE_TO_ONE:
+                        $this->createIndex($collection->getId(), $indexKey, self::INDEX_UNIQUE, [$id]);
+                        $indexesCreated[] = ['collection' => $collection->getId(), 'index' => $indexKey];
+                        if ($twoWay) {
+                            $this->createIndex($relatedCollection->getId(), $twoWayIndexKey, self::INDEX_UNIQUE, [$twoWayKey]);
+                            $indexesCreated[] = ['collection' => $relatedCollection->getId(), 'index' => $twoWayIndexKey];
+                        }
+                        break;
+                    case self::RELATION_ONE_TO_MANY:
+                        $this->createIndex($relatedCollection->getId(), $twoWayIndexKey, self::INDEX_KEY, [$twoWayKey]);
+                        $indexesCreated[] = ['collection' => $relatedCollection->getId(), 'index' => $twoWayIndexKey];
+                        break;
+                    case self::RELATION_MANY_TO_ONE:
+                        $this->createIndex($collection->getId(), $indexKey, self::INDEX_KEY, [$id]);
+                        $indexesCreated[] = ['collection' => $collection->getId(), 'index' => $indexKey];
+                        break;
+                    case self::RELATION_MANY_TO_MANY:
+                        // Indexes created on junction collection creation
+                        break;
+                    default:
+                        throw new RelationshipException('Invalid relationship type.');
+                }
+            } catch (\Throwable $e) {
+                foreach ($indexesCreated as $indexInfo) {
+                    try {
+                        $this->deleteIndex($indexInfo['collection'], $indexInfo['index']);
+                    } catch (\Throwable $cleanupError) {
+                        Console::error("Failed to cleanup index '{$indexInfo['index']}': " . $cleanupError->getMessage());
                     }
-                    break;
-                case self::RELATION_ONE_TO_MANY:
-                    $this->createIndex($relatedCollection->getId(), $twoWayIndexKey, self::INDEX_KEY, [$twoWayKey]);
-                    break;
-                case self::RELATION_MANY_TO_ONE:
-                    $this->createIndex($collection->getId(), $indexKey, self::INDEX_KEY, [$id]);
-                    break;
-                case self::RELATION_MANY_TO_MANY:
-                    // Indexes created on junction collection creation
-                    break;
-                default:
-                    throw new RelationshipException('Invalid relationship type.');
+                }
+
+                try {
+                    $this->withTransaction(function () use ($collection, $relatedCollection, $id, $twoWayKey) {
+                        $attributes = $collection->getAttribute('attributes', []);
+                        $collection->setAttribute('attributes', array_filter($attributes, fn ($attr) => $attr->getId() !== $id));
+                        $this->updateDocument(self::METADATA, $collection->getId(), $collection);
+
+                        $relatedAttributes = $relatedCollection->getAttribute('attributes', []);
+                        $relatedCollection->setAttribute('attributes', array_filter($relatedAttributes, fn ($attr) => $attr->getId() !== $twoWayKey));
+                        $this->updateDocument(self::METADATA, $relatedCollection->getId(), $relatedCollection);
+                    });
+                } catch (\Throwable $cleanupError) {
+                    Console::error("Failed to cleanup metadata for relationship '{$id}': " . $cleanupError->getMessage());
+                }
+
+                // Cleanup relationship
+                try {
+                    $this->cleanupRelationship(
+                        $collection->getId(),
+                        $relatedCollection->getId(),
+                        $type,
+                        $twoWay,
+                        $id,
+                        $twoWayKey,
+                        Database::RELATION_SIDE_PARENT
+                    );
+                } catch (\Throwable $cleanupError) {
+                    Console::error("Failed to cleanup relationship '{$id}': " . $cleanupError->getMessage());
+                }
+
+                if ($junctionCollection !== null) {
+                    try {
+                        $this->cleanupCollection($junctionCollection);
+                    } catch (\Throwable $cleanupError) {
+                        Console::error("Failed to cleanup junction collection '{$junctionCollection}': " . $cleanupError->getMessage());
+                    }
+                }
+
+                throw new DatabaseException('Failed to create relationship indexes: ' . $e->getMessage());
             }
         });
 
-        $this->trigger(self::EVENT_ATTRIBUTE_CREATE, $relationship);
+        try {
+            $this->trigger(self::EVENT_ATTRIBUTE_CREATE, $relationship);
+        } catch (\Throwable $e) {
+            // Ignore
+        }
 
         return true;
     }
@@ -2906,83 +3672,107 @@ class Database
         $relatedCollectionId = $attribute['options']['relatedCollection'];
         $relatedCollection = $this->getCollection($relatedCollectionId);
 
-        $this->updateAttributeMeta($collection->getId(), $id, function ($attribute) use ($collection, $id, $newKey, $newTwoWayKey, $twoWay, $onDelete, $type, $side) {
-            $altering = (!\is_null($newKey) && $newKey !== $id)
-                || (!\is_null($newTwoWayKey) && $newTwoWayKey !== $attribute['options']['twoWayKey']);
+        // Determine if we need to alter the database (rename columns/indexes)
+        $oldAttribute = $attributes[$attributeIndex];
+        $oldTwoWayKey = $oldAttribute['options']['twoWayKey'];
+        $altering = (!\is_null($newKey) && $newKey !== $id)
+            || (!\is_null($newTwoWayKey) && $newTwoWayKey !== $oldTwoWayKey);
 
-            $relatedCollectionId = $attribute['options']['relatedCollection'];
-            $relatedCollection = $this->getCollection($relatedCollectionId);
-            $relatedAttributes = $relatedCollection->getAttribute('attributes', []);
+        // Validate new keys don't already exist
+        if (
+            !\is_null($newTwoWayKey)
+            && \in_array($newTwoWayKey, \array_map(fn ($attribute) => $attribute['key'], $relatedCollection->getAttribute('attributes', [])))
+        ) {
+            throw new DuplicateException('Related attribute already exists');
+        }
 
-            if (
-                !\is_null($newTwoWayKey)
-                && \in_array($newTwoWayKey, \array_map(fn ($attribute) => $attribute['key'], $relatedAttributes))
-            ) {
-                throw new DuplicateException('Related attribute already exists');
+        $actualNewKey = $newKey ?? $id;
+        $actualNewTwoWayKey = $newTwoWayKey ?? $oldTwoWayKey;
+        $actualTwoWay = $twoWay ?? $oldAttribute['options']['twoWay'];
+        $actualOnDelete = $onDelete ?? $oldAttribute['options']['onDelete'];
+
+        $adapterUpdated = false;
+        if ($altering) {
+            try {
+                $adapterUpdated = $this->adapter->updateRelationship(
+                    $collection->getId(),
+                    $relatedCollection->getId(),
+                    $type,
+                    $actualTwoWay,
+                    $id,
+                    $oldTwoWayKey,
+                    $side,
+                    $actualNewKey,
+                    $actualNewTwoWayKey
+                );
+
+                if (!$adapterUpdated) {
+                    throw new DatabaseException('Failed to update relationship');
+                }
+            } catch (\Throwable $e) {
+                throw new DatabaseException("Failed to update relationship '{$id}': " . $e->getMessage(), previous: $e);
             }
+        }
 
-            $newKey ??= $attribute['key'];
-            $twoWayKey = $attribute['options']['twoWayKey'];
-            $newTwoWayKey ??= $attribute['options']['twoWayKey'];
-            $twoWay ??= $attribute['options']['twoWay'];
-            $onDelete ??= $attribute['options']['onDelete'];
+        try {
+            $this->updateAttributeMeta($collection->getId(), $id, function ($attribute) use ($actualNewKey, $actualNewTwoWayKey, $actualTwoWay, $actualOnDelete, $relatedCollection, $type, $side) {
+                $attribute->setAttribute('$id', $actualNewKey);
+                $attribute->setAttribute('key', $actualNewKey);
+                $attribute->setAttribute('options', [
+                    'relatedCollection' => $relatedCollection->getId(),
+                    'relationType' => $type,
+                    'twoWay' => $actualTwoWay,
+                    'twoWayKey' => $actualNewTwoWayKey,
+                    'onDelete' => $actualOnDelete,
+                    'side' => $side,
+                ]);
+            });
 
-            $attribute->setAttribute('$id', $newKey);
-            $attribute->setAttribute('key', $newKey);
-            $attribute->setAttribute('options', [
-                'relatedCollection' => $relatedCollection->getId(),
-                'relationType' => $type,
-                'twoWay' => $twoWay,
-                'twoWayKey' => $newTwoWayKey,
-                'onDelete' => $onDelete,
-                'side' => $side,
-            ]);
-
-
-            $this->updateAttributeMeta($relatedCollection->getId(), $twoWayKey, function ($twoWayAttribute) use ($newKey, $newTwoWayKey, $twoWay, $onDelete) {
+            $this->updateAttributeMeta($relatedCollection->getId(), $oldTwoWayKey, function ($twoWayAttribute) use ($actualNewKey, $actualNewTwoWayKey, $actualTwoWay, $actualOnDelete) {
                 $options = $twoWayAttribute->getAttribute('options', []);
-                $options['twoWayKey'] = $newKey;
-                $options['twoWay'] = $twoWay;
-                $options['onDelete'] = $onDelete;
+                $options['twoWayKey'] = $actualNewKey;
+                $options['twoWay'] = $actualTwoWay;
+                $options['onDelete'] = $actualOnDelete;
 
-                $twoWayAttribute->setAttribute('$id', $newTwoWayKey);
-                $twoWayAttribute->setAttribute('key', $newTwoWayKey);
+                $twoWayAttribute->setAttribute('$id', $actualNewTwoWayKey);
+                $twoWayAttribute->setAttribute('key', $actualNewTwoWayKey);
                 $twoWayAttribute->setAttribute('options', $options);
             });
 
             if ($type === self::RELATION_MANY_TO_MANY) {
                 $junction = $this->getJunctionCollection($collection, $relatedCollection, $side);
 
-                $this->updateAttributeMeta($junction, $id, function ($junctionAttribute) use ($newKey) {
-                    $junctionAttribute->setAttribute('$id', $newKey);
-                    $junctionAttribute->setAttribute('key', $newKey);
+                $this->updateAttributeMeta($junction, $id, function ($junctionAttribute) use ($actualNewKey) {
+                    $junctionAttribute->setAttribute('$id', $actualNewKey);
+                    $junctionAttribute->setAttribute('key', $actualNewKey);
                 });
-                $this->updateAttributeMeta($junction, $twoWayKey, function ($junctionAttribute) use ($newTwoWayKey) {
-                    $junctionAttribute->setAttribute('$id', $newTwoWayKey);
-                    $junctionAttribute->setAttribute('key', $newTwoWayKey);
+                $this->updateAttributeMeta($junction, $oldTwoWayKey, function ($junctionAttribute) use ($actualNewTwoWayKey) {
+                    $junctionAttribute->setAttribute('$id', $actualNewTwoWayKey);
+                    $junctionAttribute->setAttribute('key', $actualNewTwoWayKey);
                 });
 
-                $this->purgeCachedCollection($junction);
+                $this->withRetries(fn () => $this->purgeCachedCollection($junction));
             }
-
-            if ($altering) {
-                $updated = $this->adapter->updateRelationship(
-                    $collection->getId(),
-                    $relatedCollection->getId(),
-                    $type,
-                    $twoWay,
-                    $id,
-                    $twoWayKey,
-                    $side,
-                    $newKey,
-                    $newTwoWayKey
-                );
-
-                if (!$updated) {
-                    throw new DatabaseException('Failed to update relationship');
+        } catch (\Throwable $e) {
+            if ($adapterUpdated) {
+                try {
+                    $this->adapter->updateRelationship(
+                        $collection->getId(),
+                        $relatedCollection->getId(),
+                        $type,
+                        $actualTwoWay,
+                        $actualNewKey,
+                        $actualNewTwoWayKey,
+                        $side,
+                        $id,
+                        $oldTwoWayKey
+                    );
+                } catch (\Throwable $e) {
+                    // Ignore
                 }
             }
-        });
+            throw $e;
+        }
 
         // Update Indexes
         $renameIndex = function (string $collection, string $key, string $newKey) {
@@ -2998,59 +3788,53 @@ class Database
             );
         };
 
-        $newKey ??= $attribute['key'];
-        $twoWayKey = $attribute['options']['twoWayKey'];
-        $newTwoWayKey ??= $attribute['options']['twoWayKey'];
-        $twoWay ??= $attribute['options']['twoWay'];
-        $onDelete ??= $attribute['options']['onDelete'];
-
         switch ($type) {
             case self::RELATION_ONE_TO_ONE:
-                if ($id !== $newKey) {
-                    $renameIndex($collection->getId(), $id, $newKey);
+                if ($id !== $actualNewKey) {
+                    $renameIndex($collection->getId(), $id, $actualNewKey);
                 }
-                if ($twoWay && $twoWayKey !== $newTwoWayKey) {
-                    $renameIndex($relatedCollection->getId(), $twoWayKey, $newTwoWayKey);
+                if ($actualTwoWay && $oldTwoWayKey !== $actualNewTwoWayKey) {
+                    $renameIndex($relatedCollection->getId(), $oldTwoWayKey, $actualNewTwoWayKey);
                 }
                 break;
             case self::RELATION_ONE_TO_MANY:
                 if ($side === Database::RELATION_SIDE_PARENT) {
-                    if ($twoWayKey !== $newTwoWayKey) {
-                        $renameIndex($relatedCollection->getId(), $twoWayKey, $newTwoWayKey);
+                    if ($oldTwoWayKey !== $actualNewTwoWayKey) {
+                        $renameIndex($relatedCollection->getId(), $oldTwoWayKey, $actualNewTwoWayKey);
                     }
                 } else {
-                    if ($id !== $newKey) {
-                        $renameIndex($collection->getId(), $id, $newKey);
+                    if ($id !== $actualNewKey) {
+                        $renameIndex($collection->getId(), $id, $actualNewKey);
                     }
                 }
                 break;
             case self::RELATION_MANY_TO_ONE:
                 if ($side === Database::RELATION_SIDE_PARENT) {
-                    if ($id !== $newKey) {
-                        $renameIndex($collection->getId(), $id, $newKey);
+                    if ($id !== $actualNewKey) {
+                        $renameIndex($collection->getId(), $id, $actualNewKey);
                     }
                 } else {
-                    if ($twoWayKey !== $newTwoWayKey) {
-                        $renameIndex($relatedCollection->getId(), $twoWayKey, $newTwoWayKey);
+                    if ($oldTwoWayKey !== $actualNewTwoWayKey) {
+                        $renameIndex($relatedCollection->getId(), $oldTwoWayKey, $actualNewTwoWayKey);
                     }
                 }
                 break;
             case self::RELATION_MANY_TO_MANY:
                 $junction = $this->getJunctionCollection($collection, $relatedCollection, $side);
 
-                if ($id !== $newKey) {
-                    $renameIndex($junction, $id, $newKey);
+                if ($id !== $actualNewKey) {
+                    $renameIndex($junction, $id, $actualNewKey);
                 }
-                if ($twoWayKey !== $newTwoWayKey) {
-                    $renameIndex($junction, $twoWayKey, $newTwoWayKey);
+                if ($oldTwoWayKey !== $actualNewTwoWayKey) {
+                    $renameIndex($junction, $oldTwoWayKey, $actualNewTwoWayKey);
                 }
                 break;
             default:
                 throw new RelationshipException('Invalid relationship type.');
         }
 
-        $this->purgeCachedCollection($collection->getId());
-        $this->purgeCachedCollection($relatedCollection->getId());
+        $this->withRetries(fn () => $this->purgeCachedCollection($collection->getId()));
+        $this->withRetries(fn () => $this->purgeCachedCollection($relatedCollection->getId()));
 
         return true;
     }
@@ -3105,16 +3889,11 @@ class Database
 
         $relatedCollection->setAttribute('attributes', \array_values($relatedAttributes));
 
-        $this->silent(function () use ($collection, $relatedCollection, $type, $twoWay, $id, $twoWayKey, $side) {
-            try {
-                $this->withTransaction(function () use ($collection, $relatedCollection) {
-                    $this->updateDocument(self::METADATA, $collection->getId(), $collection);
-                    $this->updateDocument(self::METADATA, $relatedCollection->getId(), $relatedCollection);
-                });
-            } catch (\Throwable $e) {
-                throw new DatabaseException('Failed to delete relationship: ' . $e->getMessage());
-            }
+        $collectionAttributes = $collection->getAttribute('attributes');
+        $relatedCollectionAttributes = $relatedCollection->getAttribute('attributes');
 
+        // Delete indexes BEFORE dropping columns to avoid referencing non-existent columns
+        $this->silent(function () use ($collection, $relatedCollection, $type, $twoWay, $id, $twoWayKey, $side) {
             $indexKey = '_index_' . $id;
             $twoWayIndexKey = '_index_' . $twoWayKey;
 
@@ -3161,6 +3940,11 @@ class Database
             }
         });
 
+        $collection = $this->silent(fn () => $this->getCollection($collection->getId()));
+        $relatedCollection = $this->silent(fn () => $this->getCollection($relatedCollection->getId()));
+        $collection->setAttribute('attributes', $collectionAttributes);
+        $relatedCollection->setAttribute('attributes', $relatedCollectionAttributes);
+
         $deleted = $this->adapter->deleteRelationship(
             $collection->getId(),
             $relatedCollection->getId(),
@@ -3175,10 +3959,27 @@ class Database
             throw new DatabaseException('Failed to delete relationship');
         }
 
-        $this->purgeCachedCollection($collection->getId());
-        $this->purgeCachedCollection($relatedCollection->getId());
+        try {
+            $this->withRetries(function () use ($collection, $relatedCollection) {
+                $this->silent(function () use ($collection, $relatedCollection) {
+                    $this->withTransaction(function () use ($collection, $relatedCollection) {
+                        $this->updateDocument(self::METADATA, $collection->getId(), $collection);
+                        $this->updateDocument(self::METADATA, $relatedCollection->getId(), $relatedCollection);
+                    });
+                });
+            });
+        } catch (\Throwable $e) {
+            throw new DatabaseException('Failed to persist metadata after retries: ' . $e->getMessage());
+        }
 
-        $this->trigger(self::EVENT_ATTRIBUTE_DELETE, $relationship);
+        $this->withRetries(fn () => $this->purgeCachedCollection($collection->getId()));
+        $this->withRetries(fn () => $this->purgeCachedCollection($relatedCollection->getId()));
+
+        try {
+            $this->trigger(self::EVENT_ATTRIBUTE_DELETE, $relationship);
+        } catch (\Throwable $e) {
+            // Ignore
+        }
 
         return true;
     }
@@ -3226,13 +4027,28 @@ class Database
 
         $collection->setAttribute('indexes', $indexes);
 
-        $this->adapter->renameIndex($collection->getId(), $old, $new);
-
-        if ($collection->getId() !== self::METADATA) {
-            $this->silent(fn () => $this->updateDocument(self::METADATA, $collection->getId(), $collection));
+        $renamed = false;
+        try {
+            $renamed = $this->adapter->renameIndex($collection->getId(), $old, $new);
+            if (!$renamed) {
+                throw new DatabaseException('Failed to rename index');
+            }
+        } catch (\Throwable $e) {
+            throw new DatabaseException("Failed to rename index '{$old}' to '{$new}': " . $e->getMessage(), previous: $e);
         }
 
-        $this->trigger(self::EVENT_INDEX_RENAME, $indexNew);
+        $this->updateMetadata(
+            collection: $collection,
+            rollbackOperation: fn () => $this->adapter->renameIndex($collection->getId(), $new, $old),
+            shouldRollback: $renamed,
+            operationDescription: "index rename '{$old}' to '{$new}'"
+        );
+
+        try {
+            $this->trigger(self::EVENT_INDEX_RENAME, $indexNew);
+        } catch (\Throwable $e) {
+            // Ignore
+        }
 
         return true;
     }
@@ -3306,19 +4122,31 @@ class Database
                 }
                 break;
 
+            case Database::INDEX_HNSW_EUCLIDEAN:
+            case Database::INDEX_HNSW_COSINE:
+            case Database::INDEX_HNSW_DOT:
+                if (!$this->adapter->getSupportForVectors()) {
+                    throw new DatabaseException('Vector indexes are not supported');
+                }
+                break;
+
+            case self::INDEX_OBJECT:
+                if (!$this->adapter->getSupportForObject()) {
+                    throw new DatabaseException('Object indexes are not supported');
+                }
+                break;
+
             default:
-                throw new DatabaseException('Unknown index type: ' . $type . '. Must be one of ' . Database::INDEX_KEY . ', ' . Database::INDEX_UNIQUE . ', ' . Database::INDEX_FULLTEXT . ', ' . Database::INDEX_SPATIAL);
+                throw new DatabaseException('Unknown index type: ' . $type . '. Must be one of ' . Database::INDEX_KEY . ', ' . Database::INDEX_UNIQUE . ', ' . Database::INDEX_FULLTEXT . ', ' . Database::INDEX_SPATIAL . ', ' . Database::INDEX_OBJECT . ', ' . Database::INDEX_HNSW_EUCLIDEAN . ', ' . Database::INDEX_HNSW_COSINE . ', ' . Database::INDEX_HNSW_DOT);
         }
 
         /** @var array<Document> $collectionAttributes */
         $collectionAttributes = $collection->getAttribute('attributes', []);
         $indexAttributesWithTypes = [];
-        $indexAttributesRequired = [];
         foreach ($attributes as $i => $attr) {
             foreach ($collectionAttributes as $collectionAttribute) {
                 if ($collectionAttribute->getAttribute('key') === $attr) {
                     $indexAttributesWithTypes[$attr] = $collectionAttribute->getAttribute('type');
-                    $indexAttributesRequired[$attr] = $collectionAttribute->getAttribute('required', false);
 
                     /**
                      * mysql does not save length in collection when length = attributes size
@@ -3332,34 +4160,11 @@ class Database
                     $isArray = $collectionAttribute->getAttribute('array', false);
                     if ($isArray) {
                         if ($this->adapter->getMaxIndexLength() > 0) {
-                            $lengths[$i] = self::ARRAY_INDEX_LENGTH;
+                            $lengths[$i] = self::MAX_ARRAY_INDEX_LENGTH;
                         }
                         $orders[$i] = null;
                     }
                     break;
-                }
-            }
-        }
-
-        // Validate spatial index constraints
-        if ($type === self::INDEX_SPATIAL) {
-            foreach ($attributes as $attr) {
-                if (!isset($indexAttributesWithTypes[$attr])) {
-                    throw new IndexException('Attribute "' . $attr . '" not found in collection');
-                }
-
-                $attributeType = $indexAttributesWithTypes[$attr];
-                if (!in_array($attributeType, [self::VAR_POINT, self::VAR_LINESTRING, self::VAR_POLYGON])) {
-                    throw new IndexException('Spatial index can only be created on spatial attributes (point, linestring, polygon). Attribute "' . $attr . '" is of type "' . $attributeType . '"');
-                }
-            }
-
-            // Check spatial index null constraints for adapters that don't support null values
-            if (!$this->adapter->getSupportForSpatialIndexNull()) {
-                foreach ($attributes as $attr) {
-                    if (!$indexAttributesRequired[$attr]) {
-                        throw new IndexException('Spatial indexes do not allow null values. Mark the attribute "' . $attr . '" as required or create the index on a column with no null values.');
-                    }
                 }
             }
         }
@@ -3373,22 +4178,28 @@ class Database
             'orders' => $orders,
         ]);
 
-        $collection->setAttribute('indexes', $index, Document::SET_TYPE_APPEND);
-
         if ($this->validate) {
+
             $validator = new IndexValidator(
                 $collection->getAttribute('attributes', []),
+                $collection->getAttribute('indexes', []),
                 $this->adapter->getMaxIndexLength(),
                 $this->adapter->getInternalIndexesKeys(),
                 $this->adapter->getSupportForIndexArray(),
-                $this->adapter->getSupportForSpatialAttributes(),
                 $this->adapter->getSupportForSpatialIndexNull(),
                 $this->adapter->getSupportForSpatialIndexOrder(),
+                $this->adapter->getSupportForVectors(),
+                $this->adapter->getSupportForAttributes(),
+                $this->adapter->getSupportForMultipleFulltextIndexes(),
+                $this->adapter->getSupportForIdenticalIndexes(),
+                $this->adapter->getSupportForObject(),
             );
             if (!$validator->isValid($index)) {
                 throw new IndexException($validator->getDescription());
             }
         }
+
+        $created = false;
 
         try {
             $created = $this->adapter->createIndex($collection->getId(), $id, $type, $attributes, $lengths, $orders, $indexAttributesWithTypes);
@@ -3398,15 +4209,19 @@ class Database
             }
         } catch (DuplicateException $e) {
             // HACK: Metadata should still be updated, can be removed when null tenant collections are supported.
-
             if (!$this->adapter->getSharedTables() || !$this->isMigrating()) {
                 throw $e;
             }
         }
 
-        if ($collection->getId() !== self::METADATA) {
-            $this->silent(fn () => $this->updateDocument(self::METADATA, $collection->getId(), $collection));
-        }
+        $collection->setAttribute('indexes', $index, Document::SET_TYPE_APPEND);
+
+        $this->updateMetadata(
+            collection: $collection,
+            rollbackOperation: fn () => $this->cleanupIndex($collection->getId(), $id),
+            shouldRollback: $created,
+            operationDescription: "index creation '{$id}'"
+        );
 
         $this->trigger(self::EVENT_INDEX_CREATE, $index);
 
@@ -3439,15 +4254,31 @@ class Database
             }
         }
 
+        if (\is_null($indexDeleted)) {
+            throw new NotFoundException('Index not found');
+        }
+
         $deleted = $this->adapter->deleteIndex($collection->getId(), $id);
+
+        if (!$deleted) {
+            throw new DatabaseException('Failed to delete index');
+        }
 
         $collection->setAttribute('indexes', \array_values($indexes));
 
-        if ($collection->getId() !== self::METADATA) {
-            $this->silent(fn () => $this->updateDocument(self::METADATA, $collection->getId(), $collection));
-        }
+        $this->updateMetadata(
+            collection: $collection,
+            rollbackOperation: null,
+            shouldRollback: false,
+            operationDescription: "index deletion '{$id}'"
+        );
 
-        $this->trigger(self::EVENT_INDEX_DELETE, $indexDeleted);
+
+        try {
+            $this->trigger(self::EVENT_INDEX_DELETE, $indexDeleted);
+        } catch (\Throwable $e) {
+            // Ignore
+        }
 
         return $deleted;
     }
@@ -3458,9 +4289,10 @@ class Database
      * @param string $collection
      * @param string $id
      * @param Query[] $queries
-     *
+     * @param bool $forUpdate
      * @return Document
-     * @throws DatabaseException
+     * @throws NotFoundException
+     * @throws QueryException
      * @throws Exception
      */
     public function getDocument(string $collection, string $id, array $queries = [], bool $forUpdate = false): Document
@@ -3485,10 +4317,10 @@ class Database
 
         $attributes = $collection->getAttribute('attributes', []);
 
-        $this->checkQueriesType($queries);
+        $this->checkQueryTypes($queries);
 
         if ($this->validate) {
-            $validator = new DocumentValidator($attributes);
+            $validator = new DocumentValidator($attributes, $this->adapter->getSupportForAttributes());
             if (!$validator->isValid($queries)) {
                 throw new QueryException($validator->getDescription());
             }
@@ -3503,7 +4335,6 @@ class Database
         $selections = $this->validateSelections($collection, $selects);
         $nestedSelections = $this->processRelationshipQueries($relationships, $queries);
 
-        $validator = new Authorization(self::PERMISSION_READ);
         $documentSecurity = $collection->getAttribute('documentSecurity', false);
 
         [$collectionKey, $documentKey, $hashKey] = $this->getCacheKeys(
@@ -3520,14 +4351,15 @@ class Database
         }
 
         if ($cached) {
-            $document = new Document($cached);
+            $document = $this->createDocumentInstance($collection->getId(), $cached);
 
             if ($collection->getId() !== self::METADATA) {
-                if (!$validator->isValid([
+
+                if (!$this->authorization->isValid(new Input(self::PERMISSION_READ, [
                     ...$collection->getRead(),
                     ...($documentSecurity ? $document->getRead() : [])
-                ])) {
-                    return new Document();
+                ]))) {
+                    return $this->createDocumentInstance($collection->getId(), []);
                 }
             }
 
@@ -3544,16 +4376,24 @@ class Database
         );
 
         if ($document->isEmpty()) {
-            return $document;
+            return $this->createDocumentInstance($collection->getId(), []);
         }
+
+        $document = $this->adapter->castingAfter($collection, $document);
+
+        // Convert to custom document type if mapped
+        if (isset($this->documentTypes[$collection->getId()])) {
+            $document = $this->createDocumentInstance($collection->getId(), $document->getArrayCopy());
+        }
+
         $document->setAttribute('$collection', $collection->getId());
 
         if ($collection->getId() !== self::METADATA) {
-            if (!$validator->isValid([
+            if (!$this->authorization->isValid(new Input(self::PERMISSION_READ, [
                 ...$collection->getRead(),
                 ...($documentSecurity ? $document->getRead() : [])
-            ])) {
-                return new Document();
+            ]))) {
+                return $this->createDocumentInstance($collection->getId(), []);
             }
         }
 
@@ -4198,9 +5038,7 @@ class Database
      *
      * @param string $collection
      * @param Document $document
-     *
      * @return Document
-     *
      * @throws AuthorizationException
      * @throws DatabaseException
      * @throws StructureException
@@ -4226,9 +5064,9 @@ class Database
         $collection = $this->silent(fn () => $this->getCollection($collection));
 
         if ($collection->getId() !== self::METADATA) {
-            $authorization = new Authorization(self::PERMISSION_CREATE);
-            if (!$authorization->isValid($collection->getCreate())) {
-                throw new AuthorizationException($authorization->getDescription());
+            $isValid = $this->authorization->isValid(new Input(self::PERMISSION_CREATE, $collection->getCreate()));
+            if (!$isValid) {
+                throw new AuthorizationException($this->authorization->getDescription());
             }
         }
 
@@ -4269,15 +5107,20 @@ class Database
             }
         }
 
-        $structure = new Structure(
-            $collection,
-            $this->adapter->getIdAttributeType(),
-            $this->adapter->getMinDateTime(),
-            $this->adapter->getMaxDateTime(),
-        );
-        if (!$structure->isValid($document)) {
-            throw new StructureException($structure->getDescription());
+        if ($this->validate) {
+            $structure = new Structure(
+                $collection,
+                $this->adapter->getIdAttributeType(),
+                $this->adapter->getMinDateTime(),
+                $this->adapter->getMaxDateTime(),
+                $this->adapter->getSupportForAttributes()
+            );
+            if (!$structure->isValid($document)) {
+                throw new StructureException($structure->getDescription());
+            }
         }
+
+        $document = $this->adapter->castingBefore($collection, $document);
 
         $document = $this->withTransaction(function () use ($collection, $document) {
             if ($this->resolveRelationships) {
@@ -4290,11 +5133,16 @@ class Database
             // Use the write stack depth for proper MAX_DEPTH enforcement during creation
             $fetchDepth = count($this->relationshipWriteStack);
             $documents = $this->silent(fn () => $this->populateDocumentsRelationships([$document], $collection, $fetchDepth));
-            $document = $documents[0];
+            $document = $this->adapter->castingAfter($collection, $documents[0]);
         }
 
         $document = $this->casting($collection, $document);
         $document = $this->decode($collection, $document);
+
+        // Convert to custom document type if mapped
+        if (isset($this->documentTypes[$collection->getId()])) {
+            $document = $this->createDocumentInstance($collection->getId(), $document->getArrayCopy());
+        }
 
         $this->trigger(self::EVENT_DOCUMENT_CREATE, $document);
 
@@ -4333,9 +5181,8 @@ class Database
         $batchSize = \min(Database::INSERT_BATCH_SIZE, \max(1, $batchSize));
         $collection = $this->silent(fn () => $this->getCollection($collection));
         if ($collection->getId() !== self::METADATA) {
-            $authorization = new Authorization(self::PERMISSION_CREATE);
-            if (!$authorization->isValid($collection->getCreate())) {
-                throw new AuthorizationException($authorization->getDescription());
+            if (!$this->authorization->isValid(new Input(self::PERMISSION_CREATE, $collection->getCreate()))) {
+                throw new AuthorizationException($this->authorization->getDescription());
             }
         }
 
@@ -4368,19 +5215,24 @@ class Database
 
             $document = $this->encode($collection, $document);
 
-            $validator = new Structure(
-                $collection,
-                $this->adapter->getIdAttributeType(),
-                $this->adapter->getMinDateTime(),
-                $this->adapter->getMaxDateTime(),
-            );
-            if (!$validator->isValid($document)) {
-                throw new StructureException($validator->getDescription());
+            if ($this->validate) {
+                $validator = new Structure(
+                    $collection,
+                    $this->adapter->getIdAttributeType(),
+                    $this->adapter->getMinDateTime(),
+                    $this->adapter->getMaxDateTime(),
+                    $this->adapter->getSupportForAttributes()
+                );
+                if (!$validator->isValid($document)) {
+                    throw new StructureException($validator->getDescription());
+                }
             }
 
             if ($this->resolveRelationships) {
                 $document = $this->silent(fn () => $this->createDocumentRelationships($collection, $document));
             }
+
+            $document = $this->adapter->castingBefore($collection, $document);
         }
 
         foreach (\array_chunk($documents, $batchSize) as $chunk) {
@@ -4395,6 +5247,7 @@ class Database
             }
 
             foreach ($batch as $document) {
+                $document = $this->adapter->castingAfter($collection, $document);
                 $document = $this->casting($collection, $document);
                 $document = $this->decode($collection, $document);
 
@@ -5146,7 +5999,6 @@ class Database
      * @param string $id
      * @param Document $document
      * @return Document
-     *
      * @throws AuthorizationException
      * @throws ConflictException
      * @throws DatabaseException
@@ -5162,7 +6014,7 @@ class Database
         $newUpdatedAt = $document->getUpdatedAt();
         $document = $this->withTransaction(function () use ($collection, $id, $document, $newUpdatedAt) {
             $time = DateTime::now();
-            $old = Authorization::skip(fn () => $this->silent(
+            $old = $this->authorization->skip(fn () => $this->silent(
                 fn () => $this->getDocument($collection->getId(), $id, forUpdate: true)
             ));
             if ($old->isEmpty()) {
@@ -5183,11 +6035,11 @@ class Database
             $createdAt = $document->getCreatedAt();
 
             $document = \array_merge($old->getArrayCopy(), $document->getArrayCopy());
-            $document['$collection'] = $old->getAttribute('$collection');   // Make sure user doesn't switch collection ID
+            $document['$collection'] = $old->getAttribute('$collection'); // Make sure user doesn't switch collection ID
             $document['$createdAt'] = ($createdAt === null || !$this->preserveDates) ? $old->getCreatedAt() : $createdAt;
 
             if ($this->adapter->getSharedTables()) {
-                $document['$tenant'] = $old->getTenant();                   // Make sure user doesn't switch tenant
+                $document['$tenant'] = $old->getTenant(); // Make sure user doesn't switch tenant
             }
             $document = new Document($document);
 
@@ -5195,8 +6047,6 @@ class Database
                 return $attribute['type'] === Database::VAR_RELATIONSHIP;
             });
 
-            $updateValidator = new Authorization(self::PERMISSION_UPDATE);
-            $readValidator = new Authorization(self::PERMISSION_READ);
             $shouldUpdate = false;
 
             if ($collection->getId() !== self::METADATA) {
@@ -5206,14 +6056,20 @@ class Database
                     $relationships[$relationship->getAttribute('key')] = $relationship;
                 }
 
+                foreach ($document as $key => $value) {
+                    if (Operator::isOperator($value)) {
+                        $shouldUpdate = true;
+                        break;
+                    }
+                }
+
                 // Compare if the document has any changes
                 foreach ($document as $key => $value) {
-                    // Skip the nested documents as they will be checked later in recursions.
                     if (\array_key_exists($key, $relationships)) {
-                        // No need to compare nested documents more than max depth.
-                        if (count($this->relationshipWriteStack) >= Database::RELATION_MAX_DEPTH - 1) {
+                        if (\count($this->relationshipWriteStack) >= Database::RELATION_MAX_DEPTH - 1) {
                             continue;
                         }
+
                         $relationType = (string)$relationships[$key]['options']['relationType'];
                         $side = (string)$relationships[$key]['options']['side'];
                         switch ($relationType) {
@@ -5300,10 +6156,14 @@ class Database
                     ...($documentSecurity ? $old->getRead() : [])
                 ];
 
-                if ($shouldUpdate && !$updateValidator->isValid($updatePermissions)) {
-                    throw new AuthorizationException($updateValidator->getDescription());
-                } elseif (!$shouldUpdate && !$readValidator->isValid($readPermissions)) {
-                    throw new AuthorizationException($readValidator->getDescription());
+                if ($shouldUpdate) {
+                    if (!$this->authorization->isValid(new Input(self::PERMISSION_UPDATE, $updatePermissions))) {
+                        throw new AuthorizationException($this->authorization->getDescription());
+                    }
+                } else {
+                    if (!$this->authorization->isValid(new Input(self::PERMISSION_READ, $readPermissions))) {
+                        throw new AuthorizationException($this->authorization->getDescription());
+                    }
                 }
             }
 
@@ -5319,22 +6179,45 @@ class Database
 
             $document = $this->encode($collection, $document);
 
-            $structureValidator = new Structure(
-                $collection,
-                $this->adapter->getIdAttributeType(),
-                $this->adapter->getMinDateTime(),
-                $this->adapter->getMaxDateTime(),
-            );
-            if (!$structureValidator->isValid($document)) { // Make sure updated structure still apply collection rules (if any)
-                throw new StructureException($structureValidator->getDescription());
+            if ($this->validate) {
+                $structureValidator = new Structure(
+                    $collection,
+                    $this->adapter->getIdAttributeType(),
+                    $this->adapter->getMinDateTime(),
+                    $this->adapter->getMaxDateTime(),
+                    $this->adapter->getSupportForAttributes(),
+                    $old
+                );
+                if (!$structureValidator->isValid($document)) { // Make sure updated structure still apply collection rules (if any)
+                    throw new StructureException($structureValidator->getDescription());
+                }
             }
 
             if ($this->resolveRelationships) {
                 $document = $this->silent(fn () => $this->updateDocumentRelationships($collection, $old, $document));
             }
 
+            $document = $this->adapter->castingBefore($collection, $document);
+
             $this->adapter->updateDocument($collection, $id, $document, $skipPermissionsUpdate);
+
+            $document = $this->adapter->castingAfter($collection, $document);
+
             $this->purgeCachedDocument($collection->getId(), $id);
+
+            // If operators were used, refetch document to get computed values
+            $hasOperators = false;
+            foreach ($document->getArrayCopy() as $value) {
+                if (Operator::isOperator($value)) {
+                    $hasOperators = true;
+                    break;
+                }
+            }
+
+            if ($hasOperators) {
+                $refetched = $this->refetchDocuments($collection, [$document]);
+                $document = $refetched[0];
+            }
 
             return $document;
         });
@@ -5349,6 +6232,11 @@ class Database
         }
 
         $document = $this->decode($collection, $document);
+
+        // Convert to custom document type if mapped
+        if (isset($this->documentTypes[$collection->getId()])) {
+            $document = $this->createDocumentInstance($collection->getId(), $document->getArrayCopy());
+        }
 
         $this->trigger(self::EVENT_DOCUMENT_UPDATE, $document);
 
@@ -5395,17 +6283,16 @@ class Database
         }
 
         $documentSecurity = $collection->getAttribute('documentSecurity', false);
-        $authorization = new Authorization(self::PERMISSION_UPDATE);
-        $skipAuth = $authorization->isValid($collection->getUpdate());
+        $skipAuth = $this->authorization->isValid(new Input(self::PERMISSION_UPDATE, $collection->getUpdate()));
 
         if (!$skipAuth && !$documentSecurity && $collection->getId() !== self::METADATA) {
-            throw new AuthorizationException($authorization->getDescription());
+            throw new AuthorizationException($this->authorization->getDescription());
         }
 
         $attributes = $collection->getAttribute('attributes', []);
         $indexes = $collection->getAttribute('indexes', []);
 
-        $this->checkQueriesType($queries);
+        $this->checkQueryTypes($queries);
 
         if ($this->validate) {
             $validator = new DocumentsValidator(
@@ -5413,8 +6300,10 @@ class Database
                 $indexes,
                 $this->adapter->getIdAttributeType(),
                 $this->maxQueryValues,
+                $this->adapter->getMaxUIDLength(),
                 $this->adapter->getMinDateTime(),
                 $this->adapter->getMaxDateTime(),
+                $this->adapter->getSupportForAttributes()
             );
 
             if (!$validator->isValid($queries)) {
@@ -5452,16 +6341,19 @@ class Database
             applyDefaults: false
         );
 
-        // Check new document structure
-        $validator = new PartialStructure(
-            $collection,
-            $this->adapter->getIdAttributeType(),
-            $this->adapter->getMinDateTime(),
-            $this->adapter->getMaxDateTime(),
-        );
+        if ($this->validate) {
+            $validator = new PartialStructure(
+                $collection,
+                $this->adapter->getIdAttributeType(),
+                $this->adapter->getMinDateTime(),
+                $this->adapter->getMaxDateTime(),
+                $this->adapter->getSupportForAttributes(),
+                null // No old document available in bulk updates
+            );
 
-        if (!$validator->isValid($updates)) {
-            throw new StructureException($validator->getDescription());
+            if (!$validator->isValid($updates)) {
+                throw new StructureException($validator->getDescription());
+            }
         }
 
         $originalLimit = $limit;
@@ -5507,7 +6399,8 @@ class Database
                         }
 
                         $originalPermissions = $document->getPermissions();
-                        sort($originalPermissions);
+
+                        \sort($originalPermissions);
 
                         $skipPermissionsUpdate = ($originalPermissions === $currentPermissions);
                     }
@@ -5532,7 +6425,8 @@ class Database
                     if (!is_null($this->timestamp) && $oldUpdatedAt > $this->timestamp) {
                         throw new ConflictException('Document was updated after the request timestamp');
                     }
-                    $batch[$index] = $this->encode($collection, $document);
+                    $encoded = $this->encode($collection, $document);
+                    $batch[$index] = $this->adapter->castingBefore($collection, $encoded);
                 }
 
                 $this->adapter->updateDocuments(
@@ -5542,7 +6436,22 @@ class Database
                 );
             });
 
+            $updates = $this->adapter->castingBefore($collection, $updates);
+
+            $hasOperators = false;
+            foreach ($updates->getArrayCopy() as $value) {
+                if (Operator::isOperator($value)) {
+                    $hasOperators = true;
+                    break;
+                }
+            }
+
+            if ($hasOperators) {
+                $batch = $this->refetchDocuments($collection, $batch);
+            }
+
             foreach ($batch as $index => $doc) {
+                $doc = $this->adapter->castingAfter($collection, $doc);
                 $doc->removeAttribute('$skipPermissionsUpdate');
                 $this->purgeCachedDocument($collection->getId(), $doc->getId());
                 $doc = $this->decode($collection, $doc);
@@ -5766,7 +6675,7 @@ class Database
                             $removedDocuments = \array_diff($oldIds, $newIds);
 
                             foreach ($removedDocuments as $relation) {
-                                Authorization::skip(fn () => $this->skipRelationships(fn () => $this->updateDocument(
+                                $this->authorization->skip(fn () => $this->skipRelationships(fn () => $this->updateDocument(
                                     $relatedCollection->getId(),
                                     $relation,
                                     new Document([$twoWayKey => null])
@@ -5894,7 +6803,7 @@ class Database
                             ]);
 
                             foreach ($junctions as $junction) {
-                                Authorization::skip(fn () => $this->deleteDocument($junction->getCollection(), $junction->getId()));
+                                $this->authorization->skip(fn () => $this->deleteDocument($junction->getCollection(), $junction->getId()));
                             }
                         }
 
@@ -6059,16 +6968,29 @@ class Database
         $seenIds = [];
         foreach ($documents as $key => $document) {
             if ($this->getSharedTables() && $this->getTenantPerDocument()) {
-                $old = Authorization::skip(fn () => $this->withTenant($document->getTenant(), fn () => $this->silent(fn () => $this->getDocument(
+                $old = $this->authorization->skip(fn () => $this->withTenant($document->getTenant(), fn () => $this->silent(fn () => $this->getDocument(
                     $collection->getId(),
                     $document->getId(),
                 ))));
             } else {
-                $old = Authorization::skip(fn () => $this->silent(fn () => $this->getDocument(
+                $old = $this->authorization->skip(fn () => $this->silent(fn () => $this->getDocument(
                     $collection->getId(),
                     $document->getId(),
                 )));
             }
+
+            // Extract operators early to avoid comparison issues
+            $documentArray = $document->getArrayCopy();
+            $extracted = Operator::extractOperators($documentArray);
+            $operators = $extracted['operators'];
+            $regularUpdates = $extracted['updates'];
+
+            $internalKeys = \array_map(
+                fn ($attr) => $attr['$id'],
+                self::INTERNAL_ATTRIBUTES
+            );
+
+            $regularUpdatesUserOnly = \array_diff_key($regularUpdates, \array_flip($internalKeys));
 
             $skipPermissionsUpdate = true;
 
@@ -6082,13 +7004,46 @@ class Database
                 $skipPermissionsUpdate = ($originalPermissions === $currentPermissions);
             }
 
-            if (
-                empty($attribute)
-                && $skipPermissionsUpdate
-                && $old->getAttributes() == $document->getAttributes()
-            ) {
-                // If not updating a single attribute and the
-                // document is the same as the old one, skip it
+            // Only skip if no operators and regular attributes haven't changed
+            $hasChanges = false;
+            if (!empty($operators)) {
+                $hasChanges = true;
+            } elseif (!empty($attribute)) {
+                $hasChanges = true;
+            } elseif (!$skipPermissionsUpdate) {
+                $hasChanges = true;
+            } else {
+                // Check if any of the provided attributes differ from old document
+                $oldAttributes = $old->getAttributes();
+                foreach ($regularUpdatesUserOnly as $attrKey => $value) {
+                    $oldValue = $oldAttributes[$attrKey] ?? null;
+                    if ($oldValue != $value) {
+                        $hasChanges = true;
+                        break;
+                    }
+                }
+
+                // Also check if old document has attributes that new document doesn't
+                if (!$hasChanges) {
+                    $internalKeys = \array_map(
+                        fn ($attr) => $attr['$id'],
+                        self::INTERNAL_ATTRIBUTES
+                    );
+
+                    $oldUserAttributes = array_diff_key($oldAttributes, array_flip($internalKeys));
+
+                    foreach (array_keys($oldUserAttributes) as $oldAttrKey) {
+                        if (!array_key_exists($oldAttrKey, $regularUpdatesUserOnly)) {
+                            // Old document has an attribute that new document doesn't
+                            $hasChanges = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!$hasChanges) {
+                // If not updating a single attribute and the document is the same as the old one, skip it
                 unset($documents[$key]);
                 continue;
             }
@@ -6097,21 +7052,16 @@ class Database
             // If old is not empty, check if user has update permission on the collection
             // If old is not empty AND documentSecurity is enabled, check if user has update permission on the collection or document
 
-            $validator = new Authorization(
-                $old->isEmpty() ?
-                    self::PERMISSION_CREATE :
-                    self::PERMISSION_UPDATE
-            );
 
             if ($old->isEmpty()) {
-                if (!$validator->isValid($collection->getCreate())) {
-                    throw new AuthorizationException($validator->getDescription());
+                if (!$this->authorization->isValid(new Input(self::PERMISSION_CREATE, $collection->getCreate()))) {
+                    throw new AuthorizationException($this->authorization->getDescription());
                 }
-            } elseif (!$validator->isValid([
+            } elseif (!$this->authorization->isValid(new Input(self::PERMISSION_UPDATE, [
                 ...$collection->getUpdate(),
                 ...($documentSecurity ? $old->getUpdate() : [])
-            ])) {
-                throw new AuthorizationException($validator->getDescription());
+            ]))) {
+                throw new AuthorizationException($this->authorization->getDescription());
             }
 
             $updatedAt = $document->getUpdatedAt();
@@ -6159,15 +7109,19 @@ class Database
 
             $document = $this->encode($collection, $document);
 
-            $validator = new Structure(
-                $collection,
-                $this->adapter->getIdAttributeType(),
-                $this->adapter->getMinDateTime(),
-                $this->adapter->getMaxDateTime(),
-            );
+            if ($this->validate) {
+                $validator = new Structure(
+                    $collection,
+                    $this->adapter->getIdAttributeType(),
+                    $this->adapter->getMinDateTime(),
+                    $this->adapter->getMaxDateTime(),
+                    $this->adapter->getSupportForAttributes(),
+                    $old->isEmpty() ? null : $old
+                );
 
-            if (!$validator->isValid($document)) {
-                throw new StructureException($validator->getDescription());
+                if (!$validator->isValid($document)) {
+                    throw new StructureException($validator->getDescription());
+                }
             }
 
             if (!$old->isEmpty()) {
@@ -6188,6 +7142,8 @@ class Database
             }
 
             $seenIds[] = $document->getId();
+            $old = $this->adapter->castingBefore($collection, $old);
+            $document = $this->adapter->castingBefore($collection, $document);
 
             $documents[$key] = new Change(
                 old: $old,
@@ -6204,7 +7160,7 @@ class Database
             /**
              * @var array<Change> $chunk
              */
-            $batch = $this->withTransaction(fn () => Authorization::skip(fn () => $this->adapter->upsertDocuments(
+            $batch = $this->withTransaction(fn () => $this->authorization->skip(fn () => $this->adapter->upsertDocuments(
                 $collection,
                 $attribute,
                 $chunk
@@ -6224,8 +7180,25 @@ class Database
                 $batch = $this->silent(fn () => $this->populateDocumentsRelationships($batch, $collection, $this->relationshipFetchDepth));
             }
 
+            // Check if any document in the batch contains operators
+            $hasOperators = false;
+            foreach ($batch as $doc) {
+                $extracted = Operator::extractOperators($doc->getArrayCopy());
+                if (!empty($extracted['operators'])) {
+                    $hasOperators = true;
+                    break;
+                }
+            }
+
+            if ($hasOperators) {
+                $batch = $this->refetchDocuments($collection, $batch);
+            }
+
             foreach ($batch as $index => $doc) {
-                $doc = $this->decode($collection, $doc);
+                $doc = $this->adapter->castingAfter($collection, $doc);
+                if (!$hasOperators) {
+                    $doc = $this->decode($collection, $doc);
+                }
 
                 if ($this->getSharedTables() && $this->getTenantPerDocument()) {
                     $this->withTenant($doc->getTenant(), function () use ($collection, $doc) {
@@ -6236,6 +7209,10 @@ class Database
                 }
 
                 $old = $chunk[$index]->getOld();
+
+                if (!$old->isEmpty()) {
+                    $old = $this->adapter->castingAfter($collection, $old);
+                }
 
                 try {
                     $onNext && $onNext($doc, $old->isEmpty() ? null : $old);
@@ -6282,43 +7259,43 @@ class Database
         }
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
+        if ($this->adapter->getSupportForAttributes()) {
+            $attr = \array_filter($collection->getAttribute('attributes', []), function ($a) use ($attribute) {
+                return $a['$id'] === $attribute;
+            });
 
-        $attr = \array_filter($collection->getAttribute('attributes', []), function ($a) use ($attribute) {
-            return $a['$id'] === $attribute;
-        });
+            if (empty($attr)) {
+                throw new NotFoundException('Attribute not found');
+            }
 
-        if (empty($attr)) {
-            throw new NotFoundException('Attribute not found');
-        }
+            $whiteList = [
+                self::VAR_INTEGER,
+                self::VAR_FLOAT
+            ];
 
-        $whiteList = [
-            self::VAR_INTEGER,
-            self::VAR_FLOAT
-        ];
-
-        /** @var Document $attr */
-        $attr = \end($attr);
-        if (!\in_array($attr->getAttribute('type'), $whiteList) || $attr->getAttribute('array')) {
-            throw new TypeException('Attribute must be an integer or float and can not be an array.');
+            /** @var Document $attr */
+            $attr = \end($attr);
+            if (!\in_array($attr->getAttribute('type'), $whiteList) || $attr->getAttribute('array')) {
+                throw new TypeException('Attribute must be an integer or float and can not be an array.');
+            }
         }
 
         $document = $this->withTransaction(function () use ($collection, $id, $attribute, $value, $max) {
             /* @var $document Document */
-            $document = Authorization::skip(fn () => $this->silent(fn () => $this->getDocument($collection->getId(), $id, forUpdate: true))); // Skip ensures user does not need read permission for this
+            $document = $this->authorization->skip(fn () => $this->silent(fn () => $this->getDocument($collection->getId(), $id, forUpdate: true))); // Skip ensures user does not need read permission for this
 
             if ($document->isEmpty()) {
                 throw new NotFoundException('Document not found');
             }
 
-            $validator = new Authorization(self::PERMISSION_UPDATE);
-
             if ($collection->getId() !== self::METADATA) {
                 $documentSecurity = $collection->getAttribute('documentSecurity', false);
-                if (!$validator->isValid([
+
+                if (!$this->authorization->isValid(new Input(self::PERMISSION_UPDATE, [
                     ...$collection->getUpdate(),
                     ...($documentSecurity ? $document->getUpdate() : [])
-                ])) {
-                    throw new AuthorizationException($validator->getDescription());
+                ]))) {
+                    throw new AuthorizationException($this->authorization->getDescription());
                 }
             }
 
@@ -6380,44 +7357,45 @@ class Database
 
         $collection = $this->silent(fn () => $this->getCollection($collection));
 
-        $attr = \array_filter($collection->getAttribute('attributes', []), function ($a) use ($attribute) {
-            return $a['$id'] === $attribute;
-        });
+        if ($this->adapter->getSupportForAttributes()) {
+            $attr = \array_filter($collection->getAttribute('attributes', []), function ($a) use ($attribute) {
+                return $a['$id'] === $attribute;
+            });
 
-        if (empty($attr)) {
-            throw new NotFoundException('Attribute not found');
-        }
+            if (empty($attr)) {
+                throw new NotFoundException('Attribute not found');
+            }
 
-        $whiteList = [
-            self::VAR_INTEGER,
-            self::VAR_FLOAT
-        ];
+            $whiteList = [
+                self::VAR_INTEGER,
+                self::VAR_FLOAT
+            ];
 
-        /**
-         * @var Document $attr
-         */
-        $attr = \end($attr);
-        if (!\in_array($attr->getAttribute('type'), $whiteList) || $attr->getAttribute('array')) {
-            throw new TypeException('Attribute must be an integer or float and can not be an array.');
+            /**
+             * @var Document $attr
+             */
+            $attr = \end($attr);
+            if (!\in_array($attr->getAttribute('type'), $whiteList) || $attr->getAttribute('array')) {
+                throw new TypeException('Attribute must be an integer or float and can not be an array.');
+            }
         }
 
         $document = $this->withTransaction(function () use ($collection, $id, $attribute, $value, $min) {
             /* @var $document Document */
-            $document = Authorization::skip(fn () => $this->silent(fn () => $this->getDocument($collection->getId(), $id, forUpdate: true))); // Skip ensures user does not need read permission for this
+            $document = $this->authorization->skip(fn () => $this->silent(fn () => $this->getDocument($collection->getId(), $id, forUpdate: true))); // Skip ensures user does not need read permission for this
 
             if ($document->isEmpty()) {
                 throw new NotFoundException('Document not found');
             }
 
-            $validator = new Authorization(self::PERMISSION_UPDATE);
-
             if ($collection->getId() !== self::METADATA) {
                 $documentSecurity = $collection->getAttribute('documentSecurity', false);
-                if (!$validator->isValid([
+
+                if (!$this->authorization->isValid(new Input(self::PERMISSION_UPDATE, [
                     ...$collection->getUpdate(),
                     ...($documentSecurity ? $document->getUpdate() : [])
-                ])) {
-                    throw new AuthorizationException($validator->getDescription());
+                ]))) {
+                    throw new AuthorizationException($this->authorization->getDescription());
                 }
             }
 
@@ -6470,7 +7448,7 @@ class Database
         $collection = $this->silent(fn () => $this->getCollection($collection));
 
         $deleted = $this->withTransaction(function () use ($collection, $id, &$document) {
-            $document = Authorization::skip(fn () => $this->silent(
+            $document = $this->authorization->skip(fn () => $this->silent(
                 fn () => $this->getDocument($collection->getId(), $id, forUpdate: true)
             ));
 
@@ -6478,15 +7456,14 @@ class Database
                 return false;
             }
 
-            $validator = new Authorization(self::PERMISSION_DELETE);
-
             if ($collection->getId() !== self::METADATA) {
                 $documentSecurity = $collection->getAttribute('documentSecurity', false);
-                if (!$validator->isValid([
+
+                if (!$this->authorization->isValid(new Input(self::PERMISSION_DELETE, [
                     ...$collection->getDelete(),
                     ...($documentSecurity ? $document->getDelete() : [])
-                ])) {
-                    throw new AuthorizationException($validator->getDescription());
+                ]))) {
+                    throw new AuthorizationException($this->authorization->getDescription());
                 }
             }
 
@@ -6650,7 +7627,7 @@ class Database
             && $side === Database::RELATION_SIDE_CHILD
             && !$twoWay
         ) {
-            Authorization::skip(function () use ($document, $relatedCollection, $twoWayKey) {
+            $this->authorization->skip(function () use ($document, $relatedCollection, $twoWayKey) {
                 $related = $this->findOne($relatedCollection->getId(), [
                     Query::select(['$id']),
                     Query::equal($twoWayKey, [$document->getId()])
@@ -6674,7 +7651,7 @@ class Database
             $relationType === Database::RELATION_MANY_TO_ONE
             && $side === Database::RELATION_SIDE_CHILD
         ) {
-            $related = Authorization::skip(fn () => $this->findOne($relatedCollection->getId(), [
+            $related = $this->authorization->skip(fn () => $this->findOne($relatedCollection->getId(), [
                 Query::select(['$id']),
                 Query::equal($twoWayKey, [$document->getId()])
             ]));
@@ -6710,7 +7687,7 @@ class Database
                 }
 
                 // Shouldn't need read or update permission to delete
-                Authorization::skip(function () use ($document, $value, $relatedCollection, $twoWay, $twoWayKey, $side) {
+                $this->authorization->skip(function () use ($document, $value, $relatedCollection, $twoWay, $twoWayKey, $side) {
                     if (!$twoWay && $side === Database::RELATION_SIDE_CHILD) {
                         $related = $this->findOne($relatedCollection->getId(), [
                             Query::select(['$id']),
@@ -6742,7 +7719,7 @@ class Database
                     break;
                 }
                 foreach ($value as $relation) {
-                    Authorization::skip(function () use ($relatedCollection, $twoWayKey, $relation) {
+                    $this->authorization->skip(function () use ($relatedCollection, $twoWayKey, $relation) {
                         $this->skipRelationships(fn () => $this->updateDocument(
                             $relatedCollection->getId(),
                             $relation->getId(),
@@ -6768,7 +7745,7 @@ class Database
                 }
 
                 foreach ($value as $relation) {
-                    Authorization::skip(function () use ($relatedCollection, $twoWayKey, $relation) {
+                    $this->authorization->skip(function () use ($relatedCollection, $twoWayKey, $relation) {
                         $this->skipRelationships(fn () => $this->updateDocument(
                             $relatedCollection->getId(),
                             $relation->getId(),
@@ -6934,17 +7911,16 @@ class Database
         }
 
         $documentSecurity = $collection->getAttribute('documentSecurity', false);
-        $authorization = new Authorization(self::PERMISSION_DELETE);
-        $skipAuth = $authorization->isValid($collection->getDelete());
+        $skipAuth = $this->authorization->isValid(new Input(self::PERMISSION_DELETE, $collection->getDelete()));
 
         if (!$skipAuth && !$documentSecurity && $collection->getId() !== self::METADATA) {
-            throw new AuthorizationException($authorization->getDescription());
+            throw new AuthorizationException($this->authorization->getDescription());
         }
 
         $attributes = $collection->getAttribute('attributes', []);
         $indexes = $collection->getAttribute('indexes', []);
 
-        $this->checkQueriesType($queries);
+        $this->checkQueryTypes($queries);
 
         if ($this->validate) {
             $validator = new DocumentsValidator(
@@ -6952,8 +7928,10 @@ class Database
                 $indexes,
                 $this->adapter->getIdAttributeType(),
                 $this->maxQueryValues,
+                $this->adapter->getMaxUIDLength(),
                 $this->adapter->getMinDateTime(),
-                $this->adapter->getMaxDateTime()
+                $this->adapter->getMaxDateTime(),
+                $this->adapter->getSupportForAttributes()
             );
 
             if (!$validator->isValid($queries)) {
@@ -7098,23 +8076,47 @@ class Database
      * And related document reference in the collection cache.
      *
      * @param string $collectionId
-     * @param string $id
+     * @param string|null $id
      * @return bool
      * @throws Exception
      */
-    public function purgeCachedDocument(string $collectionId, string $id): bool
+    protected function purgeCachedDocumentInternal(string $collectionId, ?string $id): bool
     {
+        if ($id === null) {
+            return true;
+        }
+
         [$collectionKey, $documentKey] = $this->getCacheKeys($collectionId, $id);
 
         $this->cache->purge($collectionKey, $documentKey);
         $this->cache->purge($documentKey);
 
-        $this->trigger(self::EVENT_DOCUMENT_PURGE, new Document([
-            '$id' => $id,
-            '$collection' => $collectionId
-        ]));
-
         return true;
+    }
+
+    /**
+     * Cleans a specific document from cache and triggers EVENT_DOCUMENT_PURGE.
+     * And related document reference in the collection cache.
+     *
+     * Note: Do not retry this method as it triggers events. Use purgeCachedDocumentInternal() with retry instead.
+     *
+     * @param string $collectionId
+     * @param string|null $id
+     * @return bool
+     * @throws Exception
+     */
+    public function purgeCachedDocument(string $collectionId, ?string $id): bool
+    {
+        $result = $this->purgeCachedDocumentInternal($collectionId, $id);
+
+        if ($id !== null) {
+            $this->trigger(self::EVENT_DOCUMENT_PURGE, new Document([
+                '$id' => $id,
+                '$collection' => $collectionId
+            ]));
+        }
+
+        return $result;
     }
 
     /**
@@ -7123,7 +8125,6 @@ class Database
      * @param string $collection
      * @param array<Query> $queries
      * @param string $forPermission
-     *
      * @return array<Document>
      * @throws DatabaseException
      * @throws QueryException
@@ -7141,7 +8142,7 @@ class Database
         $attributes = $collection->getAttribute('attributes', []);
         $indexes = $collection->getAttribute('indexes', []);
 
-        $this->checkQueriesType($queries);
+        $this->checkQueryTypes($queries);
 
         if ($this->validate) {
             $validator = new DocumentsValidator(
@@ -7149,20 +8150,21 @@ class Database
                 $indexes,
                 $this->adapter->getIdAttributeType(),
                 $this->maxQueryValues,
+                $this->adapter->getMaxUIDLength(),
                 $this->adapter->getMinDateTime(),
                 $this->adapter->getMaxDateTime(),
+                $this->adapter->getSupportForAttributes()
             );
             if (!$validator->isValid($queries)) {
                 throw new QueryException($validator->getDescription());
             }
         }
 
-        $authorization = new Authorization($forPermission);
         $documentSecurity = $collection->getAttribute('documentSecurity', false);
-        $skipAuth = $authorization->isValid($collection->getPermissionsByType($forPermission));
+        $skipAuth = $this->authorization->isValid(new Input($forPermission, $collection->getPermissionsByType($forPermission)));
 
         if (!$skipAuth && !$documentSecurity && $collection->getId() !== self::METADATA) {
-            throw new AuthorizationException($authorization->getDescription());
+            throw new AuthorizationException($this->authorization->getDescription());
         }
 
         $relationships = \array_filter(
@@ -7206,7 +8208,13 @@ class Database
             throw new DatabaseException("cursor Document must be from the same Collection.");
         }
 
-        $cursor = empty($cursor) ? [] : $this->encode($collection, $cursor)->getArrayCopy();
+        if (!empty($cursor)) {
+            $cursor = $this->encode($collection, $cursor);
+            $cursor = $this->adapter->castingBefore($collection, $cursor);
+            $cursor = $cursor->getArrayCopy();
+        } else {
+            $cursor = [];
+        }
 
         /**  @var array<Query> $queries */
         $queries = \array_merge(
@@ -7218,7 +8226,7 @@ class Database
         $nestedSelections = $this->processRelationshipQueries($relationships, $queries);
 
         // Convert relationship filter queries to SQL-level subqueries
-        $queriesOrNull = $this->convertRelationshipFiltersToSubqueries($relationships, $queries);
+        $queriesOrNull = $this->convertRelationshipQueries($relationships, $queries);
 
         // If conversion returns null, it means no documents can match (relationship filter found no matches)
         if ($queriesOrNull === null) {
@@ -7238,7 +8246,7 @@ class Database
                 $forPermission
             );
 
-            $results = $skipAuth ? Authorization::skip($getResults) : $getResults();
+            $results = $skipAuth ? $this->authorization->skip($getResults) : $getResults();
         }
 
         if (!$this->inBatchRelationshipPopulation && $this->resolveRelationships && !empty($relationships) && (empty($selects) || !empty($nestedSelections))) {
@@ -7265,6 +8273,16 @@ class Database
         }
 
         foreach ($results as $index => $node) {
+
+            $node = $this->adapter->castingAfter($collection, $node);
+            $node = $this->casting($collection, $node);
+            $node = $this->decode($collection, $node, $selections);
+
+            // Convert to custom document type if mapped
+            if (isset($this->documentTypes[$collection->getId()])) {
+                $node = $this->createDocumentInstance($collection->getId(), $node->getArrayCopy());
+            }
+
             if (!$node->isEmpty()) {
                 $node->setAttribute('$collection', $collection->getId());
             }
@@ -7448,7 +8466,7 @@ class Database
         $attributes = $collection->getAttribute('attributes', []);
         $indexes = $collection->getAttribute('indexes', []);
 
-        $this->checkQueriesType($queries);
+        $this->checkQueryTypes($queries);
 
         if ($this->validate) {
             $validator = new DocumentsValidator(
@@ -7456,17 +8474,21 @@ class Database
                 $indexes,
                 $this->adapter->getIdAttributeType(),
                 $this->maxQueryValues,
+                $this->adapter->getMaxUIDLength(),
                 $this->adapter->getMinDateTime(),
                 $this->adapter->getMaxDateTime(),
+                $this->adapter->getSupportForAttributes()
             );
             if (!$validator->isValid($queries)) {
                 throw new QueryException($validator->getDescription());
             }
         }
 
-        $authorization = new Authorization(self::PERMISSION_READ);
-        if ($authorization->isValid($collection->getRead())) {
-            $skipAuth = true;
+        $documentSecurity = $collection->getAttribute('documentSecurity', false);
+        $skipAuth = $this->authorization->isValid(new Input(self::PERMISSION_READ, $collection->getRead()));
+
+        if (!$skipAuth && !$documentSecurity && $collection->getId() !== self::METADATA) {
+            throw new AuthorizationException($this->authorization->getDescription());
         }
 
         $relationships = \array_filter(
@@ -7477,7 +8499,7 @@ class Database
         $queries = Query::groupByType($queries)['filters'];
         $queries = $this->convertQueries($collection, $queries);
 
-        $queriesOrNull = $this->convertRelationshipFiltersToSubqueries($relationships, $queries);
+        $queriesOrNull = $this->convertRelationshipQueries($relationships, $queries);
 
         if ($queriesOrNull === null) {
             return 0;
@@ -7486,7 +8508,7 @@ class Database
         $queries = $queriesOrNull;
 
         $getCount = fn () => $this->adapter->count($collection, $queries, $max);
-        $count = $skipAuth ?? false ? Authorization::skip($getCount) : $getCount();
+        $count = $skipAuth ? $this->authorization->skip($getCount) : $getCount();
 
         $this->trigger(self::EVENT_DOCUMENT_COUNT, $count);
 
@@ -7512,7 +8534,7 @@ class Database
         $attributes = $collection->getAttribute('attributes', []);
         $indexes = $collection->getAttribute('indexes', []);
 
-        $this->checkQueriesType($queries);
+        $this->checkQueryTypes($queries);
 
         if ($this->validate) {
             $validator = new DocumentsValidator(
@@ -7520,12 +8542,21 @@ class Database
                 $indexes,
                 $this->adapter->getIdAttributeType(),
                 $this->maxQueryValues,
+                $this->adapter->getMaxUIDLength(),
                 $this->adapter->getMinDateTime(),
                 $this->adapter->getMaxDateTime(),
+                $this->adapter->getSupportForAttributes()
             );
             if (!$validator->isValid($queries)) {
                 throw new QueryException($validator->getDescription());
             }
+        }
+
+        $documentSecurity = $collection->getAttribute('documentSecurity', false);
+        $skipAuth = $this->authorization->isValid(new Input(self::PERMISSION_READ, $collection->getRead()));
+
+        if (!$skipAuth && !$documentSecurity && $collection->getId() !== self::METADATA) {
+            throw new AuthorizationException($this->authorization->getDescription());
         }
 
         $relationships = \array_filter(
@@ -7534,8 +8565,7 @@ class Database
         );
 
         $queries = $this->convertQueries($collection, $queries);
-
-        $queriesOrNull = $this->convertRelationshipFiltersToSubqueries($relationships, $queries);
+        $queriesOrNull = $this->convertRelationshipQueries($relationships, $queries);
 
         // If conversion returns null, it means no documents can match (relationship filter found no matches)
         if ($queriesOrNull === null) {
@@ -7544,7 +8574,8 @@ class Database
 
         $queries = $queriesOrNull;
 
-        $sum = $this->adapter->sum($collection, $attribute, $queries, $max);
+        $getSum = fn () => $this->adapter->sum($collection, $attribute, $queries, $max);
+        $sum = $skipAuth ? $this->authorization->skip($getSum) : $getSum();
 
         $this->trigger(self::EVENT_DOCUMENT_SUM, $sum);
 
@@ -7604,6 +8635,11 @@ class Database
 
             // Continue on optional param with no default
             if (is_null($value) && is_null($default)) {
+                continue;
+            }
+
+            // Skip encoding for Operator objects
+            if ($value instanceof Operator) {
                 continue;
             }
 
@@ -7698,12 +8734,16 @@ class Database
                 }
             }
 
+            // Skip decoding for Operator objects (shouldn't happen, but safety check)
+            if ($value instanceof Operator) {
+                continue;
+            }
+
             $value = ($array) ? $value : [$value];
             $value = (is_null($value)) ? [] : $value;
 
             foreach ($value as $index => $node) {
-
-                foreach (array_reverse($filters) as $filter) {
+                foreach (\array_reverse($filters) as $filter) {
                     $node = $this->decodeAttribute($filter, $node, $document, $key);
                 }
                 $value[$index] = $node;
@@ -7756,7 +8796,7 @@ class Database
      */
     public function casting(Document $collection, Document $document): Document
     {
-        if ($this->adapter->getSupportForCasting()) {
+        if (!$this->adapter->getSupportForCasting()) {
             return $document;
         }
 
@@ -7817,11 +8857,12 @@ class Database
         return $document;
     }
 
+
     /**
      * Encode Attribute
      *
      * Passes the attribute $value, and $document context to a predefined filter
-     *  that allow you to manipulate the input format of the given attribute.
+     * that allow you to manipulate the input format of the given attribute.
      *
      * @param string $name
      * @param mixed $value
@@ -7858,9 +8899,9 @@ class Database
      * @param string $filter
      * @param mixed $value
      * @param Document $document
-     *
+     * @param string $attribute
      * @return mixed
-     * @throws DatabaseException
+     * @throws NotFoundException
      */
     protected function decodeAttribute(string $filter, mixed $value, Document $document, string $attribute): mixed
     {
@@ -7926,10 +8967,11 @@ class Database
                 $keys[] = $attribute['key'] ?? $attribute['$id'];
             }
         }
-
-        $invalid = \array_diff($selections, $keys);
-        if (!empty($invalid) && !\in_array('*', $invalid)) {
-            throw new QueryException('Cannot select attributes: ' . \implode(', ', $invalid));
+        if ($this->adapter->getSupportForAttributes()) {
+            $invalid = \array_diff($selections, $keys);
+            if (!empty($invalid) && !\in_array('*', $invalid)) {
+                throw new QueryException('Cannot select attributes: ' . \implode(', ', $invalid));
+            }
         }
 
         $selections = \array_merge($selections, $relationshipSelections);
@@ -7976,15 +9018,15 @@ class Database
      * @throws QueryException
      * @throws \Utopia\Database\Exception
      */
-    public static function convertQueries(Document $collection, array $queries): array
+    public function convertQueries(Document $collection, array $queries): array
     {
         foreach ($queries as $index => $query) {
             if ($query->isNested()) {
-                $values = self::convertQueries($collection, $query->getValues());
+                $values = $this->convertQueries($collection, $query->getValues());
                 $query->setValues($values);
             }
 
-            $query = self::convertQuery($collection, $query);
+            $query = $this->convertQuery($collection, $query);
 
             $queries[$index] = $query;
         }
@@ -7999,7 +9041,7 @@ class Database
      * @throws QueryException
      * @throws \Utopia\Database\Exception
      */
-    public static function convertQuery(Document $collection, Query $query): Query
+    public function convertQuery(Document $collection, Query $query): Query
     {
         /**
          * @var array<Document> $attributes
@@ -8026,7 +9068,9 @@ class Database
                 $values = $query->getValues();
                 foreach ($values as $valueIndex => $value) {
                     try {
-                        $values[$valueIndex] = DateTime::setTimezone($value);
+                        $values[$valueIndex] = $this->adapter->getSupportForUTCCasting()
+                            ? $this->adapter->setUTCDatetime($value)
+                            : DateTime::setTimezone($value);
                     } catch (\Throwable $e) {
                         throw new QueryException($e->getMessage(), $e->getCode(), $e);
                     }
@@ -8070,7 +9114,7 @@ class Database
      * @param string $collectionId
      * @param string|null $documentId
      * @param array<string> $selects
-     * @return array{0: ?string, 1: ?string, 2: ?string}
+     * @return array{0: string, 1: string, 2: string}
      */
     public function getCacheKeys(string $collectionId, ?string $documentId = null, array $selects = []): array
     {
@@ -8103,8 +9147,8 @@ class Database
 
         return [
             $collectionKey,
-            $documentKey ?? null,
-            $documentHashKey ?? null
+            $documentKey ?? '',
+            $documentHashKey ?? ''
         ];
     }
 
@@ -8113,7 +9157,7 @@ class Database
      * @return void
      * @throws QueryException
      */
-    private function checkQueriesType(array $queries): void
+    private function checkQueryTypes(array $queries): void
     {
         foreach ($queries as $query) {
             if (!$query instanceof Query) {
@@ -8121,7 +9165,7 @@ class Database
             }
 
             if ($query->isNested()) {
-                $this->checkQueriesType($query->getValues());
+                $this->checkQueryTypes($query->getValues());
             }
         }
     }
@@ -8378,7 +9422,7 @@ class Database
     }
 
     /**
-     * Convert relationship filter queries to SQL-safe subqueries recursively
+     * Convert relationship queries to SQL-safe subqueries recursively
      *
      * Queries like Query::equal('author.name', ['Alice']) are converted to
      * Query::equal('author', [<matching author IDs>])
@@ -8399,7 +9443,7 @@ class Database
      * @param array<Query> $queries
      * @return array<Query>|null Returns null if relationship filters cannot match any documents
      */
-    private function convertRelationshipFiltersToSubqueries(
+    private function convertRelationshipQueries(
         array $relationships,
         array $queries,
     ): ?array {
@@ -8658,4 +9702,183 @@ class Database
                 throw new DatabaseException('Unknown spatial type: ' . $type);
         }
     }
+
+    /**
+     * Retry a callable with exponential backoff
+     *
+     * @param callable $operation The operation to retry
+     * @param int $maxAttempts Maximum number of retry attempts
+     * @param int $initialDelayMs Initial delay in milliseconds
+     * @param float $multiplier Backoff multiplier
+     * @return void The result of the operation
+     * @throws \Throwable The last exception if all retries fail
+     */
+    private function withRetries(
+        callable $operation,
+        int $maxAttempts = 3,
+        int $initialDelayMs = 100,
+        float $multiplier = 2.0
+    ): void {
+        $attempt = 0;
+        $delayMs = $initialDelayMs;
+        $lastException = null;
+
+        while ($attempt < $maxAttempts) {
+            try {
+                $operation();
+                return;
+            } catch (\Throwable $e) {
+                $lastException = $e;
+                $attempt++;
+
+                if ($attempt >= $maxAttempts) {
+                    break;
+                }
+
+                if (\extension_loaded('swoole') && Coroutine::getCid() > 0) {
+                    Coroutine::sleep($delayMs / 1000);
+                } else {
+                    \usleep($delayMs * 1000);
+                }
+
+                $delayMs = (int)($delayMs * $multiplier);
+            }
+        }
+
+        throw $lastException;
+    }
+
+    /**
+     * Generic cleanup operation with retry logic
+     *
+     * @param callable $operation The cleanup operation to execute
+     * @param string $resourceType Type of resource being cleaned up (e.g., 'attribute', 'index')
+     * @param string $resourceId ID of the resource being cleaned up
+     * @param int $maxAttempts Maximum retry attempts
+     * @return void
+     * @throws DatabaseException If cleanup fails after all retries
+     */
+    private function cleanup(
+        callable $operation,
+        string $resourceType,
+        string $resourceId,
+        int $maxAttempts = 3
+    ): void {
+        try {
+            $this->withRetries($operation, maxAttempts: $maxAttempts);
+        } catch (\Throwable $e) {
+            Console::error("Failed to cleanup {$resourceType} '{$resourceId}' after {$maxAttempts} attempts: " . $e->getMessage());
+            throw $e;
+        }
+    }
+
+    /**
+     * Cleanup (delete) an index with retry logic
+     *
+     * @param string $collectionId The collection ID
+     * @param string $indexId The index ID
+     * @param int $maxAttempts Maximum retry attempts
+     * @return void
+     * @throws DatabaseException If cleanup fails after all retries
+     */
+    private function cleanupIndex(
+        string $collectionId,
+        string $indexId,
+        int $maxAttempts = 3
+    ): void {
+        $this->cleanup(
+            fn () => $this->adapter->deleteIndex($collectionId, $indexId),
+            'index',
+            $indexId,
+            $maxAttempts
+        );
+    }
+
+    /**
+     * Persist metadata with automatic rollback on failure
+     *
+     * Centralizes the common pattern of:
+     * 1. Attempting to persist metadata with retry
+     * 2. Rolling back database operations if metadata persistence fails
+     * 3. Providing detailed error messages for both success and failure scenarios
+     *
+     * @param Document $collection The collection document to persist
+     * @param callable|null $rollbackOperation Cleanup operation to run if persistence fails (null if no cleanup needed)
+     * @param bool $shouldRollback Whether rollback should be attempted (e.g., false for duplicates in shared tables)
+     * @param string $operationDescription Description of the operation for error messages
+     * @param bool $rollbackReturnsErrors Whether rollback operation returns error array (true) or throws (false)
+     * @param bool $silentRollback Whether rollback errors should be silently caught (true) or thrown (false)
+     * @return void
+     * @throws DatabaseException If metadata persistence fails after all retries
+     */
+    private function updateMetadata(
+        Document $collection,
+        ?callable $rollbackOperation,
+        bool $shouldRollback,
+        string $operationDescription = 'operation',
+        bool $rollbackReturnsErrors = false,
+        bool $silentRollback = false
+    ): void {
+        try {
+            if ($collection->getId() !== self::METADATA) {
+                $this->withRetries(
+                    fn () => $this->silent(fn () => $this->updateDocument(self::METADATA, $collection->getId(), $collection))
+                );
+            }
+        } catch (\Throwable $e) {
+            // Attempt rollback only if conditions are met
+            if ($shouldRollback && $rollbackOperation !== null) {
+                if ($rollbackReturnsErrors) {
+                    // Batch mode: rollback returns array of errors
+                    $cleanupErrors = $rollbackOperation();
+                    if (!empty($cleanupErrors)) {
+                        throw new DatabaseException(
+                            "Failed to persist metadata after retries and cleanup encountered errors for {$operationDescription}: " . $e->getMessage() . ' | Cleanup errors: ' . implode(', ', $cleanupErrors),
+                            previous: $e
+                        );
+                    }
+                } elseif ($silentRollback) {
+                    // Silent mode: swallow rollback errors
+                    try {
+                        $rollbackOperation();
+                    } catch (\Throwable $e) {
+                        // Silent rollback - errors are swallowed
+                    }
+                } else {
+                    // Regular mode: rollback throws on failure
+                    try {
+                        $rollbackOperation();
+                    } catch (\Throwable $ex) {
+                        throw new DatabaseException(
+                            "Failed to persist metadata after retries and cleanup failed for {$operationDescription}: " . $ex->getMessage() . ' | Cleanup error: ' . $e->getMessage(),
+                            previous: $e
+                        );
+                    }
+                }
+            }
+
+            throw new DatabaseException(
+                "Failed to persist metadata after retries for {$operationDescription}: " . $e->getMessage(),
+                previous: $e
+            );
+        }
+    }
+
+    /**
+     * Rollback metadata state by removing specified attributes from collection
+     *
+     * @param Document $collection The collection document
+     * @param array<string> $attributeIds Attribute IDs to remove
+     * @return void
+     */
+    private function rollbackAttributeMetadata(Document $collection, array $attributeIds): void
+    {
+        $attributes = $collection->getAttribute('attributes', []);
+        $filteredAttributes = \array_filter(
+            $attributes,
+            fn ($attr) => !\in_array($attr->getId(), $attributeIds)
+        );
+        $collection->setAttribute('attributes', \array_values($filteredAttributes));
+    }
+
 }
